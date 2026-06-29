@@ -1578,3 +1578,259 @@ github_profiles
 [ ] /profiles 返回 [] 或数组数据
 [ ] /github/profile 可以保存 GitHub profile
 ```
+
+## AWS 持续收费资源与清理方法
+
+这一节记录当前学习项目中可能持续产生费用的 AWS 资源。学习完成、当天不继续调试时，建议检查并清理。
+
+### 1. NAT Gateway
+
+作用：
+
+```txt
+让私有子网里的 Lambda 可以访问外网，例如 GitHub API。
+```
+
+为什么会收费：
+
+```txt
+NAT Gateway 即使没有请求，也可能按小时收费；有流量时还会按流量收费。
+```
+
+清理位置：
+
+```txt
+AWS Console -> VPC -> NAT gateways
+```
+
+清理方法：
+
+```txt
+找到 hono-sam-nat-gateway -> Actions -> Delete NAT gateway
+```
+
+注意：
+
+```txt
+删除 NAT Gateway 后，私有子网里的 Lambda 可能无法访问外网。
+如果后面还要让 Lambda 调 GitHub API，需要重新创建或通过 SAM 重新部署。
+```
+
+### 2. RDS / Aurora PostgreSQL 数据库
+
+作用：
+
+```txt
+保存 github_profiles 表和业务数据。
+```
+
+为什么会收费：
+
+```txt
+数据库只要存在，通常就会持续产生计算、存储、备份等费用。
+Aurora Serverless v2 即使最小容量较低，也仍然可能产生费用。
+```
+
+清理位置：
+
+```txt
+AWS Console -> Aurora and RDS -> Databases
+```
+
+清理方法：
+
+```txt
+选择数据库 -> Actions -> Delete
+```
+
+学习项目建议：
+
+```txt
+如果数据不重要，可以不创建最终快照。
+如果后面还想恢复数据，就创建最终快照。
+```
+
+注意：
+
+```txt
+删除数据库会删除线上数据。
+删除前确认 github_profiles 里的数据是否还需要保留。
+```
+
+### 3. EC2 跳板机
+
+作用：
+
+```txt
+进入 VPC 内部，用 psql 调试私有 RDS。
+```
+
+为什么会收费：
+
+```txt
+EC2 运行时会按实例时间收费；关联的 EBS 磁盘也可能收费。
+```
+
+清理位置：
+
+```txt
+AWS Console -> EC2 -> Instances
+```
+
+临时不用时：
+
+```txt
+选择实例 -> Instance state -> Stop instance
+```
+
+彻底不用时：
+
+```txt
+选择实例 -> Instance state -> Terminate instance
+```
+
+注意：
+
+```txt
+Stop 只是停止计算资源，EBS 磁盘通常还在，可能仍有少量存储费用。
+Terminate 才是彻底删除实例。
+```
+
+### 4. Elastic IP
+
+作用：
+
+```txt
+给 NAT Gateway 或 EC2 提供固定公网 IP。
+```
+
+为什么会收费：
+
+```txt
+Elastic IP 如果没有绑定到正在运行的资源，通常会产生费用。
+```
+
+清理位置：
+
+```txt
+AWS Console -> VPC -> Elastic IPs
+```
+
+清理方法：
+
+```txt
+确认没有被使用 -> Actions -> Release Elastic IP address
+```
+
+注意：
+
+```txt
+NAT Gateway 删除后，它使用的 Elastic IP 可能需要单独释放。
+```
+
+### 5. Secrets Manager
+
+作用：
+
+```txt
+保存 RDS 的 username/password，Lambda 通过 Secret ARN 读取数据库凭证。
+```
+
+为什么会收费：
+
+```txt
+Secret 本身可能按月收费，读取次数也可能计费。
+```
+
+清理位置：
+
+```txt
+AWS Console -> Secrets Manager -> Secrets
+```
+
+清理方法：
+
+```txt
+选择对应 secret -> Actions -> Delete secret
+```
+
+注意：
+
+```txt
+如果 Secret 是 RDS 托管的，优先从 RDS 删除数据库。
+RDS 删除后，相关托管 Secret 通常会一起处理或进入可删除状态。
+```
+
+### 6. CloudWatch Logs
+
+作用：
+
+```txt
+保存 Lambda 运行日志，排查 Internal Server Error、权限错误、数据库连接错误。
+```
+
+为什么会收费：
+
+```txt
+日志写入和长期保存可能产生费用。
+```
+
+清理位置：
+
+```txt
+AWS Console -> CloudWatch -> Log groups
+```
+
+清理方法：
+
+```txt
+找到 /aws/lambda/hono-sam-github-crud-... -> Actions -> Delete log group
+```
+
+更推荐的做法：
+
+```txt
+给 Log group 设置较短保留期，例如 7 天。
+```
+
+### 7. API Gateway / Lambda
+
+作用：
+
+```txt
+API Gateway 接收公网 HTTP 请求，Lambda 执行 Hono 应用。
+```
+
+为什么会收费：
+
+```txt
+主要按请求次数和执行时间收费。低频学习项目费用通常较低，但不是完全无风险。
+```
+
+清理方式：
+
+```txt
+使用 SAM 删除整个 stack：
+
+sam delete --stack-name hono-sam-github-crud --region ap-northeast-1
+```
+
+注意：
+
+```txt
+sam delete 会删除由 SAM/CloudFormation 管理的资源。
+如果 RDS、EC2、NAT Gateway 是手动创建的，可能需要去对应控制台单独删除。
+```
+
+### 最后清理检查清单
+
+```txt
+[ ] CloudFormation stack 已删除或确认继续保留
+[ ] RDS / Aurora 数据库已删除或确认继续保留
+[ ] NAT Gateway 已删除
+[ ] Elastic IP 已释放
+[ ] EC2 跳板机已 Stop 或 Terminate
+[ ] Secrets Manager 中不需要的 Secret 已删除
+[ ] CloudWatch Log group 已设置保留期或删除
+[ ] S3 中 SAM artifacts bucket 不再需要的文件已清理
+```

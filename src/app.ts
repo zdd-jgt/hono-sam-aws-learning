@@ -49,6 +49,63 @@ app.get('/', (c) => {
         cursor: pointer;
       }
 
+      .toolbar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        margin-top: 32px;
+      }
+
+      .profile-list {
+        display: grid;
+        gap: 12px;
+        margin-top: 12px;
+      }
+
+      .profile-item {
+        display: grid;
+        grid-template-columns: 56px 1fr auto;
+        gap: 12px;
+        align-items: center;
+        border: 1px solid #ddd;
+        border-radius: 8px;
+        padding: 12px;
+      }
+
+      .profile-item img {
+        width: 48px;
+        height: 48px;
+        border-radius: 50%;
+        background: #eee;
+      }
+
+      .profile-name {
+        font-weight: bold;
+      }
+
+      .profile-login {
+        color: #555;
+        font-size: 14px;
+      }
+
+      .profile-actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      .profile-actions button {
+        font-size: 14px;
+        padding: 8px 12px;
+      }
+
+      .empty {
+        color: #666;
+        border: 1px dashed #ccc;
+        border-radius: 8px;
+        padding: 16px;
+      }
+
       pre {
         background: #f4f4f4;
         padding: 16px;
@@ -72,22 +129,160 @@ app.get('/', (c) => {
     <h2>返回结果</h2>
     <pre id="result">等待提交...</pre>
 
+    <div class="toolbar">
+      <h2>数据库用户列表</h2>
+      <button id="refresh-button" type="button">刷新列表</button>
+    </div>
+    <div id="profile-list" class="profile-list">
+      <div class="empty">加载中...</div>
+    </div>
+
     <script>
       const form = document.getElementById('profile-form')
       const tokenInput = document.getElementById('token')
       const result = document.getElementById('result')
+      const profileList = document.getElementById('profile-list')
+      const refreshButton = document.getElementById('refresh-button')
+
+      function showMessage(message, isError = false) {
+        result.textContent = message
+        result.className = isError ? 'error' : ''
+      }
+
+      function createProfileItem(profile) {
+        const item = document.createElement('div')
+        item.className = 'profile-item'
+
+        const avatar = document.createElement('img')
+        avatar.src = profile.avatarUrl || ''
+        avatar.alt = profile.login + ' avatar'
+
+        const info = document.createElement('div')
+        const name = document.createElement('div')
+        name.className = 'profile-name'
+        name.textContent = profile.name || '未设置名称'
+
+        const login = document.createElement('div')
+        login.className = 'profile-login'
+        login.textContent = '@' + profile.login + ' · ID: ' + profile.id
+
+        info.append(name, login)
+
+        const actions = document.createElement('div')
+        actions.className = 'profile-actions'
+
+        const editButton = document.createElement('button')
+        editButton.type = 'button'
+        editButton.textContent = '编辑名称'
+        editButton.addEventListener('click', () => updateProfileName(profile))
+
+        const deleteButton = document.createElement('button')
+        deleteButton.type = 'button'
+        deleteButton.textContent = '删除'
+        deleteButton.addEventListener('click', () => deleteProfile(profile))
+
+        actions.append(editButton, deleteButton)
+        item.append(avatar, info, actions)
+
+        return item
+      }
+
+      async function loadProfiles() {
+        profileList.innerHTML = '<div class="empty">加载中...</div>'
+
+        try {
+          const response = await fetch('/profiles')
+          const profiles = await response.json()
+
+          if (!response.ok) {
+            profileList.innerHTML = '<div class="empty">加载失败</div>'
+            showMessage(JSON.stringify(profiles, null, 2), true)
+            return
+          }
+
+          profileList.textContent = ''
+
+          if (profiles.length === 0) {
+            const empty = document.createElement('div')
+            empty.className = 'empty'
+            empty.textContent = '数据库里还没有用户，请先通过 Token 获取并保存。'
+            profileList.append(empty)
+            return
+          }
+
+          profiles.forEach((profile) => {
+            profileList.append(createProfileItem(profile))
+          })
+        } catch (error) {
+          profileList.innerHTML = '<div class="empty">加载失败，请检查服务是否正常运行</div>'
+        }
+      }
+
+      async function updateProfileName(profile) {
+        const nextName = window.prompt('请输入新的名称', profile.name || '')
+
+        if (nextName === null) {
+          return
+        }
+
+        try {
+          const response = await fetch('/profiles/' + profile.id, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ name: nextName.trim() || null }),
+          })
+
+          const data = await response.json()
+
+          if (!response.ok) {
+            showMessage(JSON.stringify(data, null, 2), true)
+            return
+          }
+
+          showMessage(JSON.stringify(data, null, 2))
+          await loadProfiles()
+        } catch (error) {
+          showMessage('更新失败，请检查服务是否正常运行', true)
+        }
+      }
+
+      async function deleteProfile(profile) {
+        const confirmed = window.confirm('确认删除 @' + profile.login + ' 吗？')
+
+        if (!confirmed) {
+          return
+        }
+
+        try {
+          const response = await fetch('/profiles/' + profile.id, {
+            method: 'DELETE',
+          })
+
+          const data = await response.json()
+
+          if (!response.ok) {
+            showMessage(JSON.stringify(data, null, 2), true)
+            return
+          }
+
+          showMessage(JSON.stringify(data, null, 2))
+          await loadProfiles()
+        } catch (error) {
+          showMessage('删除失败，请检查服务是否正常运行', true)
+        }
+      }
 
       form.addEventListener('submit', async (event) => {
         event.preventDefault()
 
-        result.textContent = '请求中...'
-        result.className = ''
+        showMessage('请求中...')
 
         const token = tokenInput.value.trim()
 
         if (!token) {
-          result.textContent = '请先输入 GitHub Token'
-          result.className = 'error'
+          showMessage('请先输入 GitHub Token', true)
           return
         }
 
@@ -103,18 +298,20 @@ app.get('/', (c) => {
           const data = await response.json()
 
           if (!response.ok) {
-            result.textContent = JSON.stringify(data, null, 2)
-            result.className = 'error'
+            showMessage(JSON.stringify(data, null, 2), true)
             return
           }
 
-          result.textContent = JSON.stringify(data, null, 2)
+          showMessage(JSON.stringify(data, null, 2))
           tokenInput.value = ''
+          await loadProfiles()
         } catch (error) {
-          result.textContent = '请求失败，请检查服务是否正常运行'
-          result.className = 'error'
+          showMessage('请求失败，请检查服务是否正常运行', true)
         }
       })
+
+      refreshButton.addEventListener('click', loadProfiles)
+      loadProfiles()
     </script>
   </body>
 </html>
