@@ -1232,3 +1232,349 @@ github_profiles
 [完成] 可以进入 psql 并看到 hono_sam_learning=#
 [下一步] 安装 Drizzle 并创建 github_profiles 表
 ```
+
+---
+
+## 九、AWS RDS + Lambda 部署故障复盘
+
+这一节记录一次线上部署排查过程。最终现象是：
+
+```txt
+GET /profiles 最终成功返回 []
+POST /github/profile 最终成功保存并返回 GitHub profile
+```
+
+这代表下面链路已经打通：
+
+```txt
+API Gateway
+  -> Lambda / Hono
+  -> Secrets Manager
+  -> RDS PostgreSQL
+  -> github_profiles
+```
+
+### 最终根因
+
+本次问题的源头主要是代码和部署配置不匹配：
+
+```txt
+1. 代码最初假设 Secrets Manager 里有完整数据库连接信息。
+2. 但 RDS 托管 Secret 实际只有 username/password，没有 host/port/dbname。
+3. Lambda 环境变量最初没有补充 DB_HOST、DB_PORT、DB_NAME。
+4. Lambda 连接 RDS PostgreSQL 时最初没有开启 SSL。
+```
+
+最终需要同时修复代码和配置：
+
+```ts
+const client = postgres(databaseUrl, {
+  ssl: process.env.DB_SSL === 'true' ? 'require' : false,
+})
+```
+
+```yaml
+Environment:
+  Variables:
+    DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+    DB_HOST: <your-rds-endpoint>.ap-northeast-1.rds.amazonaws.com
+    DB_PORT: '5432'
+    DB_NAME: appdb
+    DB_SSL: 'true'
+    AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+```
+
+中途出现的 IAM `AccessDeniedException` 是排查过程中的阻塞问题，也需要修复，但不是最终导致数据库连接失败的核心根因。
+
+### 问题 1：/profiles 返回 Internal Server Error
+
+表面现象：
+
+```txt
+curl https://<api-id>.execute-api.ap-northeast-1.amazonaws.com/profiles
+Internal Server Error
+```
+
+原因：
+
+```txt
+API Gateway 已经成功调用 Lambda，但 Lambda 内部执行失败。
+Internal Server Error 只是外层结果，真正原因要去 CloudWatch Logs 看 Lambda 日志。
+```
+
+排查方法：
+
+```bash
+aws logs tail "/aws/lambda/<真实 Lambda 函数名>" --region ap-northeast-1 --since 5m
+```
+
+结论：
+
+```txt
+不要只看 curl 返回值。
+线上 Lambda 报错必须看 CloudWatch 最新日志。
+```
+
+### 问题 2：Lambda 读取 Secrets Manager 被拒绝
+
+日志现象：
+
+```txt
+AccessDeniedException:
+not authorized to perform: secretsmanager:GetSecretValue
+```
+
+原因：
+
+```txt
+Lambda 的执行角色没有正确授权读取数据库 Secret。
+template.yaml 里需要给 HonoApiFunction 的 Policies 增加 secretsmanager:GetSecretValue。
+```
+
+这属于部署权限阻塞：
+
+```txt
+如果没有这一步，Lambda 无法读取 username/password。
+但权限修好后，后面又暴露出 Secret 字段缺失和 RDS SSL 配置问题。
+```
+
+正确配置：
+
+```yaml
+Policies:
+  - AWSLambdaBasicExecutionRole
+  - AWSLambdaVPCAccessExecutionRole
+  - Statement:
+      - Effect: Allow
+        Action:
+          - secretsmanager:GetSecretValue
+        Resource: !Sub '${DatabaseSecretArn}*'
+```
+
+注意点：
+
+```txt
+Secrets Manager 的实际 ARN 末尾可能有随机后缀。
+使用 !Sub '${DatabaseSecretArn}*' 可以避免 ARN 后缀不匹配。
+!Sub 后面的字符串必须加引号，否则 CloudFormation 可能解析失败。
+```
+
+错误写法示例：
+
+```yaml
+Resource: !Sub ${DatabaseSecretArn}*
+```
+
+可能报错：
+
+```txt
+Unresolved resource dependencies [${DatabaseSecretArn}*]
+```
+
+验证 IAM 是否允许：
+
+```bash
+aws iam simulate-principal-policy \
+  --policy-source-arn arn:aws:iam::<account-id>:role/<lambda-role-name> \
+  --action-names secretsmanager:GetSecretValue \
+  --resource-arns '<secret-arn>'
+```
+
+期望结果：
+
+```txt
+EvalDecision: allowed
+```
+
+### 问题 3：RDS 托管 Secret 不能直接编辑
+
+现象：
+
+```txt
+This secret is managed by Amazon RDS (service ID: rds), and you must use that service to update it.
+```
+
+原因：
+
+```txt
+这个 Secret 是 RDS 托管的 Secret。
+RDS 自动管理 username/password，不允许直接在 Secrets Manager 手动修改 Secret value。
+```
+
+实际影响：
+
+```txt
+RDS 托管 Secret 里可能只有 username 和 password。
+它不一定包含 host、port、dbname。
+```
+
+本项目解决方案：
+
+```txt
+username/password 从 Secrets Manager 读取。
+DB_HOST、DB_PORT、DB_NAME 放到 Lambda 环境变量。
+```
+
+template.yaml 中需要配置：
+
+```yaml
+Environment:
+  Variables:
+    DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+    DB_HOST: <your-rds-endpoint>.ap-northeast-1.rds.amazonaws.com
+    DB_PORT: '5432'
+    DB_NAME: appdb
+    DB_SSL: 'true'
+    AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+```
+
+代码中需要组合：
+
+```ts
+const host = secret.host || process.env.DB_HOST
+const port = secret.port || Number(process.env.DB_PORT || 5432)
+const dbname = secret.dbname || secret.database || process.env.DB_NAME || 'appdb'
+```
+
+### 问题 4：TypeError: Invalid URL
+
+日志现象：
+
+```txt
+TypeError: Invalid URL
+```
+
+原因：
+
+```txt
+代码从 Secret 里读取 host、port、dbname，但 RDS 托管 Secret 只有 username/password。
+导致拼出来的数据库连接串包含 undefined。
+```
+
+错误结果类似：
+
+```txt
+postgres://app_user:password@undefined:undefined/appdb
+```
+
+解决方式：
+
+```txt
+不要依赖 RDS 托管 Secret 提供 host/port/dbname。
+在 Lambda 环境变量里提供 DB_HOST、DB_PORT、DB_NAME。
+```
+
+### 问题 5：RDS 拒绝非 SSL 连接
+
+日志现象：
+
+```txt
+no pg_hba.conf entry for host "10.0.x.x", user "app_user", database "appdb", no encryption
+```
+
+原因：
+
+```txt
+Lambda 使用 postgres 驱动连接 RDS 时没有启用 SSL。
+RDS PostgreSQL 要求加密连接，因此拒绝 no encryption 的连接。
+```
+
+本地 EC2 psql 能成功，是因为测试命令使用了：
+
+```txt
+sslmode=require
+```
+
+代码修复：
+
+```ts
+const client = postgres(databaseUrl, {
+  ssl: process.env.DB_SSL === 'true' ? 'require' : false,
+})
+```
+
+Lambda 环境变量：
+
+```yaml
+DB_SSL: 'true'
+```
+
+本地 Docker 开发不设置 DB_SSL，因此仍然走非 SSL：
+
+```txt
+DATABASE_URL=postgres://app_user:app_password@localhost:5432/hono_sam_learning
+```
+
+### 问题 6：Drizzle migration 没有把表建到 RDS
+
+现象：
+
+```sql
+appdb=> \dt
+Did not find any relations.
+```
+
+原因判断：
+
+```txt
+RDS 可以连接，但 github_profiles 表没有创建。
+npm run db:migrate 执行时可能没有真正连到 RDS 目标库，或者 migration 记录与目标库状态不一致。
+```
+
+临时解决方式：
+
+```txt
+通过 EC2 psql 手动执行 drizzle/0000_xxx.sql 里的 CREATE TABLE。
+```
+
+验证方式：
+
+```sql
+\dt
+```
+
+期望看到：
+
+```txt
+github_profiles
+```
+
+后续建议：
+
+```txt
+后面需要把 RDS migration 做成稳定流程。
+可选方案包括 Migration Lambda、GitHub Actions migration job、或正式的运维脚本。
+```
+
+### 本次排查关键结论
+
+```txt
+1. 本次最终根因是代码和配置不匹配，不是单纯的 AWS 服务故障。
+2. RDS 托管 Secret 只提供 username/password，代码不能假设它一定包含 host/port/dbname。
+3. DB_HOST、DB_PORT、DB_NAME 应通过 Lambda 环境变量提供。
+4. RDS PostgreSQL 线上连接需要 SSL，Lambda 侧要配置 DB_SSL='true' 并在代码里启用 ssl: 'require'。
+5. Internal Server Error 只是外层错误，真正原因必须看 CloudWatch。
+6. Lambda 读 Secret 需要 IAM Role 显式允许 secretsmanager:GetSecretValue。
+7. Lambda 在 VPC 私有子网中访问 RDS，需要 RDS 安全组允许 LambdaSecurityGroup 访问 5432。
+8. EC2 跳板机只是调试工具，不是 Lambda 访问 RDS 的必需路径。
+9. Resource: '*' 只能临时排查，成功后要收紧到指定 Secret ARN。
+```
+
+### 下次部署检查清单
+
+```txt
+[ ] template.yaml 中 DATABASE_SECRET_ARN 已配置
+[ ] template.yaml 中 DB_HOST 已配置为 RDS Endpoint
+[ ] template.yaml 中 DB_PORT='5432'
+[ ] template.yaml 中 DB_NAME='appdb'
+[ ] template.yaml 中 DB_SSL='true'
+[ ] Lambda Policies 包含 secretsmanager:GetSecretValue
+[ ] Secret ARN 使用真实 Secrets Manager ARN，不是 RDS ARN，也不是 Lambda ARN
+[ ] 权限 Resource 不长期使用 '*'
+[ ] RDS Security Group 允许 LambdaSecurityGroup 访问 5432
+[ ] RDS appdb 中存在 github_profiles 表
+[ ] CloudWatch 最新日志没有 AccessDeniedException
+[ ] CloudWatch 最新日志没有 no encryption
+[ ] /profiles 返回 [] 或数组数据
+[ ] /github/profile 可以保存 GitHub profile
+```

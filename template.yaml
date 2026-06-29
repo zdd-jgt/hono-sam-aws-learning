@@ -7,11 +7,22 @@ Globals:
     Runtime: nodejs20.x
     Timeout: 15
     MemorySize: 256
-    
+
 Parameters:
   DatabaseSecretArn:
     Type: String
     Description: ARN of the RDS database secret in AWS Secrets Manager
+  DatabaseHost:
+    Type: String
+    Description: RDS PostgreSQL endpoint hostname
+  DatabasePort:
+    Type: String
+    Default: '5432'
+    Description: RDS PostgreSQL port
+  DatabaseName:
+    Type: String
+    Default: appdb
+    Description: PostgreSQL database name
 
 Resources:
   AppVpc:
@@ -166,6 +177,10 @@ Resources:
       Environment:
         Variables:
           DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+          DB_HOST: !Ref DatabaseHost
+          DB_PORT: !Ref DatabasePort
+          DB_NAME: !Ref DatabaseName
+          DB_SSL: 'true'
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
       CodeUri: .
       Handler: src/lambda.handler
@@ -184,7 +199,7 @@ Resources:
             - Effect: Allow
               Action:
                 - secretsmanager:GetSecretValue
-              Resource: !Ref DatabaseSecretArn
+              Resource: !Sub '${DatabaseSecretArn}*'
       Events:
         ApiRoot:
           Type: HttpApi

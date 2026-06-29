@@ -163,7 +163,7 @@ app.post("/github/profile", async (c) => {
     html_url: string | null
   }
 
-  const db = getDb()
+  const db = await getDb()
   // db.insert(githubProfiles) 准备往 github_profiles 表插入数据。
   const [savedProfile] = await db
     .insert(githubProfiles)
@@ -191,7 +191,7 @@ app.post("/github/profile", async (c) => {
 })
 
 app.get('/profiles', async (c) => {
-  const db = getDb()
+  const db = await getDb()
   const profiles = await db.select().from(githubProfiles)
 
   return c.json(profiles)
@@ -199,11 +199,11 @@ app.get('/profiles', async (c) => {
 
 app.get('/profiles/:id', async (c) => {
   const id = Number(c.req.param('id'))
-  const db = getDb()
   if (Number.isNaN(id)) {
     return c.json({ error: 'id must be a number' }, 400)
   }
 
+  const db = await getDb()
   const [profile] = await db
     .select()
     .from(githubProfiles)
@@ -224,12 +224,11 @@ app.post('/profiles', async (c) => {
     avatarUrl?: string
     htmlUrl?: string
   }>()
-  const db = getDb()
 
   if (!body.githubId || !body.login) {
     return c.json({ error: 'githubId and login are required' }, 400)
   }
-
+  const db = await getDb()
   const [profile] = await db
     .insert(githubProfiles)
     .values({
@@ -257,7 +256,7 @@ app.patch('/profiles/:id', async (c) => {
     avatarUrl?: string
     htmlUrl?: string
   }>()
-  const db = getDb()
+  const db = await getDb()
   const [profile] = await db
     .update(githubProfiles)
     .set({
@@ -280,7 +279,7 @@ app.delete('/profiles/:id', async (c) => {
   if (Number.isNaN(id)) {
     return c.json({ error: 'id must be a number' }, 400)
   }
-  const db = getDb()
+  const db = await getDb()
   const [profile] = await db
     .delete(githubProfiles)
     .where(eq(githubProfiles.id, id))
