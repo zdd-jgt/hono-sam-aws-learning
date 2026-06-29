@@ -7,6 +7,11 @@ Globals:
     Runtime: nodejs20.x
     Timeout: 15
     MemorySize: 256
+    
+Parameters:
+  DatabaseSecretArn:
+    Type: String
+    Description: ARN of the RDS database secret in AWS Secrets Manager
 
 Resources:
   AppVpc:
@@ -158,6 +163,10 @@ Resources:
   HonoApiFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Environment:
+        Variables:
+          DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+          AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
       CodeUri: .
       Handler: src/lambda.handler
       Architectures:
@@ -171,6 +180,11 @@ Resources:
       Policies:
         - AWSLambdaBasicExecutionRole
         - AWSLambdaVPCAccessExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref DatabaseSecretArn
       Events:
         ApiRoot:
           Type: HttpApi
