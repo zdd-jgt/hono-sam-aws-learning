@@ -1,0 +1,12 @@
+# 不允许把本地配置或密钥打进镜像
+.env
+.env.*
+!.env.example
+
+.git
+*.log
+coverage
+tmp
+
+# 忽略本地 go build ./cmd/server 生成的开发二进制文件。
+/server

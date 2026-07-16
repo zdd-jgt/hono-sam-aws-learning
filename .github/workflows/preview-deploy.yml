@@ -1,0 +1,27 @@
+name: Deploy PR Preview (manual)
+
+# 预览环境一律由仓库管理员手动触发，不响应 PR、push 或 comment 事件。
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 要部署的 PR 编号，例如 101
+        required: true
+        type: string
+
+# 调用方必须允许被调用工作流申请 OIDC Token；它不会获得长期 AWS Access Key。
+permissions:
+  contents: read
+  pull-requests: read
+  id-token: write
+
+concurrency:
+  group: manual-pr-preview-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    name: Authorize manual preview
+    uses: ./.github/workflows/_preview-deploy.yml
+    with:
+      pr_number: ${{ inputs.pr_number }}

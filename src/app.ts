@@ -1,12 +1,33 @@
 import { Hono } from "hono";
-import { eq } from "drizzle-orm";
-import { getDb } from "./db/client";
-import { githubProfiles } from "./db/schema";
+import {
+  createProfile,
+  deleteProfile,
+  generateIntroduction,
+  getProfile,
+  GoDataServiceError,
+  listProfiles,
+  updateProfile,
+  upsertGitHubProfile,
+} from './services/go-data-client'
 
 // app.ts 只负责“这个应用有哪些接口”。
 // 它不关心自己运行在本地，还是运行在 AWS Lambda。
 const app = new Hono()
 
+// API Gateway 的 ANY 代理路由会把浏览器的 OPTIONS 预检请求转发给 Hono。
+// 这里只返回成功状态；允许的 Origin、Method 和 Header 仍由 API Gateway 统一控制。
+app.options('*', (c) => c.body(null, 204))
+
+// 所有数据库操作都由 Go 服务完成。
+// Hono 只保留公网 API、GitHub 调用和请求编排，不再导入 Drizzle 数据库客户端。
+function goDataErrorResponse(error: unknown) {
+  if (error instanceof GoDataServiceError) {
+    return Response.json({ error: error.message }, { status: error.status })
+  }
+
+  console.error('unexpected Go data service error', error)
+  return Response.json({ error: 'unexpected server error' }, { status: 500 })
+}
 
 app.get("/health", (c) => {
     return c.json({ok: true})
@@ -360,38 +381,27 @@ app.post("/github/profile", async (c) => {
     html_url: string | null
   }
 
-  const db = await getDb()
-  // db.insert(githubProfiles) 准备往 github_profiles 表插入数据。
-  const [savedProfile] = await db
-    .insert(githubProfiles)
-    .values({
+  try {
+    // Token 不会发送给 Go；Go 只接收 GitHub 返回的公开用户资料。
+    const savedProfile = await upsertGitHubProfile({
       githubId: profile.id,
       login: profile.login,
       name: profile.name,
       avatarUrl: profile.avatar_url,
       htmlUrl: profile.html_url,
-      updatedAt: new Date(),
     })
-    .onConflictDoUpdate({
-      target: githubProfiles.githubId,
-      set: {
-        login: profile.login,
-        name: profile.name,
-        avatarUrl: profile.avatar_url,
-        htmlUrl: profile.html_url,
-        updatedAt: new Date(),
-      },
-    })
-    .returning()
-
-  return c.json(savedProfile, 201)
+    return c.json(savedProfile, 201)
+  } catch (error) {
+    return goDataErrorResponse(error)
+  }
 })
 
 app.get('/profiles', async (c) => {
-  const db = await getDb()
-  const profiles = await db.select().from(githubProfiles)
-
-  return c.json(profiles)
+  try {
+    return c.json(await listProfiles())
+  } catch (error) {
+    return goDataErrorResponse(error)
+  }
 })
 
 app.get('/profiles/:id', async (c) => {
@@ -400,17 +410,11 @@ app.get('/profiles/:id', async (c) => {
     return c.json({ error: 'id must be a number' }, 400)
   }
 
-  const db = await getDb()
-  const [profile] = await db
-    .select()
-    .from(githubProfiles)
-    .where(eq(githubProfiles.id, id))
-
-  if (!profile) {
-    return c.json({ error: 'profile not found' }, 404)
+  try {
+    return c.json(await getProfile(id))
+  } catch (error) {
+    return goDataErrorResponse(error)
   }
-
-  return c.json(profile)
 })
 
 app.post('/profiles', async (c) => {
@@ -425,19 +429,18 @@ app.post('/profiles', async (c) => {
   if (!body.githubId || !body.login) {
     return c.json({ error: 'githubId and login are required' }, 400)
   }
-  const db = await getDb()
-  const [profile] = await db
-    .insert(githubProfiles)
-    .values({
+  try {
+    const profile = await createProfile({
       githubId: body.githubId,
       login: body.login,
       name: body.name,
       avatarUrl: body.avatarUrl,
       htmlUrl: body.htmlUrl,
     })
-    .returning()
-
-  return c.json(profile, 201)
+    return c.json(profile, 201)
+  } catch (error) {
+    return goDataErrorResponse(error)
+  }
 })
 
 app.patch('/profiles/:id', async (c) => {
@@ -453,21 +456,24 @@ app.patch('/profiles/:id', async (c) => {
     avatarUrl?: string
     htmlUrl?: string
   }>()
-  const db = await getDb()
-  const [profile] = await db
-    .update(githubProfiles)
-    .set({
-      ...body,
-      updatedAt: new Date(),
-    })
-    .where(eq(githubProfiles.id, id))
-    .returning()
+  try {
+    return c.json(await updateProfile(id, body))
+  } catch (error) {
+    return goDataErrorResponse(error)
+  }
+})
 
-  if (!profile) {
-    return c.json({ error: 'profile not found' }, 404)
+app.post('/profiles/:id/introduction', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (Number.isNaN(id)) {
+    return c.json({ error: 'id must be a number' }, 400)
   }
 
-  return c.json(profile)
+  try {
+    return c.json(await generateIntroduction(id))
+  } catch (error) {
+    return goDataErrorResponse(error)
+  }
 })
 
 app.delete('/profiles/:id', async (c) => {
@@ -476,17 +482,11 @@ app.delete('/profiles/:id', async (c) => {
   if (Number.isNaN(id)) {
     return c.json({ error: 'id must be a number' }, 400)
   }
-  const db = await getDb()
-  const [profile] = await db
-    .delete(githubProfiles)
-    .where(eq(githubProfiles.id, id))
-    .returning()
-
-  if (!profile) {
-    return c.json({ error: 'profile not found' }, 404)
+  try {
+    return c.json(await deleteProfile(id))
+  } catch (error) {
+    return goDataErrorResponse(error)
   }
-
-  return c.json({ deleted: true, profile })
 })
 
 export default app

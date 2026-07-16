@@ -1,0 +1,4 @@
+# CI/CD、基础设施和数据库迁移属于高风险路径，必须由仓库所有者审核。
+/.github/workflows/ @zdd-jgt
+/infra/ @zdd-jgt
+/go-service/internal/database/migrations/ @zdd-jgt

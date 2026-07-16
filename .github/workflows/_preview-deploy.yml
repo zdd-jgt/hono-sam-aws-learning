@@ -1,0 +1,144 @@
+name: Authorized PR Preview Deployment
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: 要检查并部署的 PR 编号
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  id-token: write
+
+jobs:
+  authorize:
+    name: Validate owner, PR and OIDC claims
+    runs-on: ubuntu-latest
+    # 必须先在 GitHub Settings -> Environments 中创建并保护 preview。
+    environment: preview
+    steps:
+      - name: Validate manual dispatcher and PR
+        id: pr
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+        with:
+          script: |
+            const authorizedActor = 'zdd-jgt'
+            if (context.actor !== authorizedActor) {
+              core.setFailed(`只有 ${authorizedActor} 可以手动部署 PR 预览环境`)
+              return
+            }
+            if (context.ref !== 'refs/heads/main') {
+              core.setFailed('手动部署工作流必须从 main 分支运行')
+              return
+            }
+
+            // workflow_dispatch 输入只从环境变量读取，不能直接插入 JavaScript 源码。
+            const pullNumber = Number.parseInt(process.env.PR_NUMBER_INPUT ?? '', 10)
+            if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) {
+              core.setFailed('pr_number 必须是正整数')
+              return
+            }
+
+            const { data: pull } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pullNumber,
+            })
+            const currentRepository = `${context.repo.owner}/${context.repo.repo}`
+            const branchPattern = /^(feature|fix|chore|refactor|docs|test)-[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+            if (pull.state !== 'open') {
+              core.setFailed(`PR #${pullNumber} 不是打开状态`)
+              return
+            }
+            if (pull.draft) {
+              core.setFailed(`PR #${pullNumber} 仍是 Draft，不能部署`)
+              return
+            }
+            if (pull.base.ref !== 'main') {
+              core.setFailed(`PR #${pullNumber} 必须合并到 main`)
+              return
+            }
+            // 公开仓库的 Fork PR 只能跑无权限 CI，不能把外部代码直接放进共享 VPC/RDS。
+            if (pull.head.repo?.full_name !== currentRepository) {
+              core.setFailed('Fork PR 禁止部署；请审查后由管理员复制到本仓库分支')
+              return
+            }
+            if (!branchPattern.test(pull.head.ref) || pull.head.ref.length > 40) {
+              core.setFailed('PR 分支名不符合 feature-20260711 格式或超过 40 个字符')
+              return
+            }
+            if (!pull.title.startsWith(pull.head.ref)) {
+              core.setFailed(`PR 标题必须以 ${pull.head.ref} 开头`)
+              return
+            }
+
+            core.setOutput('head_sha', pull.head.sha)
+            core.setOutput('branch_name', pull.head.ref)
+            core.setOutput('deployment_key', pull.head.ref)
+            core.setOutput('db_schema', pull.head.ref.replaceAll('-', '_'))
+            core.info(`已授权 PR #${pullNumber}: ${pull.head.ref}@${pull.head.sha}`)
+
+      - name: Read safe OIDC claims
+        id: oidc
+        uses: actions/github-script@v8
+        with:
+          script: |
+            // 只解析并输出非敏感 claims，绝不打印完整 OIDC Token。
+            const token = await core.getIDToken('sts.amazonaws.com')
+            const segments = token.split('.')
+            if (segments.length !== 3) {
+              core.setFailed('GitHub 返回的 OIDC Token 格式无效')
+              return
+            }
+
+            const claims = JSON.parse(Buffer.from(segments[1], 'base64url').toString('utf8'))
+            const safeKeys = [
+              'aud',
+              'sub',
+              'actor',
+              'actor_id',
+              'repository',
+              'repository_id',
+              'repository_owner_id',
+              'environment',
+              'ref',
+              'workflow',
+              'job_workflow_ref',
+            ]
+            for (const key of safeKeys) {
+              const value = String(claims[key] ?? '<missing>')
+              core.info(`${key}=${value}`)
+              core.setOutput(key, value)
+            }
+
+      - name: Stop before AWS deployment
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BRANCH_NAME: ${{ steps.pr.outputs.branch_name }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          OIDC_SUB: ${{ steps.oidc.outputs.sub }}
+          ACTOR_ID: ${{ steps.oidc.outputs.actor_id }}
+          REPOSITORY_ID: ${{ steps.oidc.outputs.repository_id }}
+          OWNER_ID: ${{ steps.oidc.outputs.repository_owner_id }}
+          JOB_WORKFLOW_REF: ${{ steps.oidc.outputs.job_workflow_ref }}
+        run: |
+          {
+            echo "## 手动 PR 预览授权检查通过"
+            echo
+            echo "- PR：#$PR_NUMBER"
+            echo "- 分支：\`$BRANCH_NAME\`"
+            echo "- Commit：\`$HEAD_SHA\`"
+            echo "- OIDC sub：\`$OIDC_SUB\`"
+            echo "- actor_id：\`$ACTOR_ID\`"
+            echo "- repository_id：\`$REPOSITORY_ID\`"
+            echo "- repository_owner_id：\`$OWNER_ID\`"
+            echo "- job_workflow_ref：\`$JOB_WORKFLOW_REF\`"
+            echo
+            echo "> 当前阶段只读取 claims，没有登录 AWS，也没有部署资源。"
+          } >> "$GITHUB_STEP_SUMMARY"

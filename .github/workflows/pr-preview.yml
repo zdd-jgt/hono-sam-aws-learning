@@ -1,0 +1,188 @@
+name: PR Preview CI
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+# 这个工作流先只做规则校验、变更检测和构建测试。
+# AWS/Cloudflare 部署会在 OIDC、IAM 和 CDK 审核完成后接入，避免误建付费资源。
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Branch / PR Guard
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_key: ${{ steps.context.outputs.deployment_key }}
+      db_schema: ${{ steps.context.outputs.db_schema }}
+      resource_suffix: ${{ steps.context.outputs.resource_suffix }}
+    steps:
+      - name: Validate branch and PR names
+        id: context
+        shell: bash
+        env:
+          BRANCH_NAME: ${{ github.head_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # 示例：feature-20260711。禁止斜杠、下划线和大写字母，避免资源名转换不一致。
+          if [[ ! "$BRANCH_NAME" =~ ^(feature|fix|chore|refactor|docs|test)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+            echo "分支名不符合规则，应类似 feature-20260711" >&2
+            exit 1
+          fi
+          if (( ${#BRANCH_NAME} > 40 )); then
+            echo "分支名不能超过 40 个字符，否则 Lambda 函数名会超长" >&2
+            exit 1
+          fi
+          if [[ "$PR_TITLE" != "$BRANCH_NAME"* ]]; then
+            echo "PR 标题必须以分支名开头，例如：$BRANCH_NAME: 增加个人介绍" >&2
+            exit 1
+          fi
+
+          # Header 使用连字符；PostgreSQL Schema 使用下划线；内部资源再附加 PR 编号。
+          echo "deployment_key=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+          echo "db_schema=${BRANCH_NAME//-/_}" >> "$GITHUB_OUTPUT"
+          echo "resource_suffix=$BRANCH_NAME-pr-$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+  changes:
+    name: Detect changed components
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.detect.outputs.frontend }}
+      hono: ${{ steps.detect.outputs.hono }}
+      go: ${{ steps.detect.outputs.go }}
+      database: ${{ steps.detect.outputs.database }}
+      infra: ${{ steps.detect.outputs.infra }}
+    steps:
+      - name: Checkout complete history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect paths
+        id: detect
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION_NAME: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          changed_files="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+
+          frontend=false
+          hono=false
+          go=false
+          database=false
+          infra=false
+
+          while IFS= read -r file; do
+            case "$file" in
+              frontend/*) frontend=true ;;
+            esac
+            case "$file" in
+              src/*|package.json|package-lock.json|tsconfig.json|template.yaml) hono=true ;;
+            esac
+            case "$file" in
+              go-service/*) go=true ;;
+            esac
+            case "$file" in
+              go-service/internal/database/migrations/*) database=true ;;
+            esac
+            case "$file" in
+              infra/*|.github/workflows/pr-preview.yml) infra=true ;;
+            esac
+          done <<< "$changed_files"
+
+          # PR 第一次创建或重新打开时，必须构建完整环境，不能只部署半套地址。
+          if [[ "$ACTION_NAME" == "opened" || "$ACTION_NAME" == "reopened" ]]; then
+            frontend=true
+            hono=true
+            go=true
+            database=true
+            infra=true
+          fi
+
+          for name in frontend hono go database infra; do
+            echo "$name=${!name}" >> "$GITHUB_OUTPUT"
+          done
+
+  frontend-ci:
+    name: Build frontend
+    needs: [guard, changes]
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --prefix frontend
+      - run: npm run build --prefix frontend
+
+  hono-ci:
+    name: Test Hono and Router
+    needs: [guard, changes]
+    if: needs.changes.outputs.hono == 'true' || needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run test:router
+      - run: npm run typecheck
+
+  go-ci:
+    name: Test Go service and migrations
+    needs: [guard, changes]
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.database == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-service/go.mod
+          cache-dependency-path: go-service/go.sum
+      - run: go -C ./go-service test ./...
+
+  plan:
+    name: Preview deployment plan
+    needs: [guard, changes, frontend-ci, hono-ci, go-ci]
+    if: always() && needs.guard.result == 'success' && needs.changes.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write plan summary
+        env:
+          DEPLOYMENT_KEY: ${{ needs.guard.outputs.deployment_key }}
+          DB_SCHEMA: ${{ needs.guard.outputs.db_schema }}
+          RESOURCE_SUFFIX: ${{ needs.guard.outputs.resource_suffix }}
+          FRONTEND: ${{ needs.changes.outputs.frontend }}
+          HONO: ${{ needs.changes.outputs.hono }}
+          GO_SERVICE: ${{ needs.changes.outputs.go }}
+          DATABASE: ${{ needs.changes.outputs.database }}
+          INFRA: ${{ needs.changes.outputs.infra }}
+        run: |
+          {
+            echo "## PR Preview 计划（尚未执行云部署）"
+            echo
+            echo "- Header/部署键：\`$DEPLOYMENT_KEY\`"
+            echo "- 数据库 Schema：\`$DB_SCHEMA\`"
+            echo "- 内部资源后缀：\`$RESOURCE_SUFFIX\`"
+            echo "- 前端变化：\`$FRONTEND\`"
+            echo "- Hono 变化：\`$HONO\`"
+            echo "- Go 变化：\`$GO_SERVICE\`"
+            echo "- 迁移变化：\`$DATABASE\`"
+            echo "- CDK/工作流变化：\`$INFRA\`"
+          } >> "$GITHUB_STEP_SUMMARY"

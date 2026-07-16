@@ -26,4 +26,11 @@ VITE_API_PROXY_TARGET=http://localhost:3000
 
 访问 `http://localhost:5173`。Vite 只把 `/api/*` 转发到 Hono `3000`；个人介绍也先调用 Hono，再由 Hono 调用 Go。
 
-部署到 Cloudflare Pages 时，只需把 `VITE_API_BASE_URL` 设置为 Hono/API Gateway 的公网地址。不要配置 Go 的地址，因为 Go 服务不对公网开放。
+部署到 Cloudflare Pages 时，前端继续使用同源的 `VITE_API_BASE_URL=/api`。Pages Function 需要配置：
+
+```txt
+SHARED_API_BASE_URL=https://<共享 HTTP API ID>.execute-api.ap-northeast-1.amazonaws.com
+PREVIEW_DEPLOYMENT_KEY=feature-20260711
+```
+
+`PREVIEW_DEPLOYMENT_KEY` 每个 PR 不同，Pages Function 会把它写入 `X-Junigo-Deployment`。不要配置 Go 的地址，因为 Go 服务不对公网开放。
