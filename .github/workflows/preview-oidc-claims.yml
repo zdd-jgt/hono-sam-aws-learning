@@ -1,0 +1,48 @@
+name: Inspect Preview OIDC Claims
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  inspect:
+    name: Read non-sensitive OIDC claims
+    if: github.actor == 'zdd-jgt' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: preview
+    steps:
+      - name: Read safe claims without logging the token
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const token = await core.getIDToken('sts.amazonaws.com')
+            const segments = token.split('.')
+            if (segments.length !== 3) {
+              core.setFailed('GitHub 返回的 OIDC Token 格式无效')
+              return
+            }
+
+            const claims = JSON.parse(Buffer.from(segments[1], 'base64url').toString('utf8'))
+            const safeKeys = [
+              'aud',
+              'sub',
+              'actor',
+              'actor_id',
+              'repository',
+              'repository_id',
+              'repository_owner_id',
+              'environment',
+              'ref',
+              'workflow',
+              'job_workflow_ref',
+            ]
+            const lines = ['## Preview OIDC claims', '']
+            for (const key of safeKeys) {
+              const value = String(claims[key] ?? '<missing>')
+              core.info(`${key}=${value}`)
+              lines.push(`- ${key}：\`${value}\``)
+            }
+            await core.summary.addRaw(lines.join('\n')).write()

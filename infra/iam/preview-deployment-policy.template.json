@@ -1,0 +1,132 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RunOnlySharedPreviewDatabaseProject",
+      "Effect": "Allow",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "ForAllValues:StringEquals": {
+          "codebuild:environment.environmentVariables.name": [
+            "PREVIEW_OPERATION",
+            "SOURCE_SHA",
+            "DB_SCHEMA"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "MonitorAndStopSharedPreviewDatabaseBuilds",
+      "Effect": "Allow",
+      "Action": [
+        "codebuild:BatchGetBuilds",
+        "codebuild:StopBuild"
+      ],
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database"
+    },
+    {
+      "Sid": "DenyBuildspecOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:source.buildspec": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyBuildImageOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:environment.image": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyComputeTypeOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:environment.computeType": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyPrivilegedModeOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:environment.privilegedMode": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyServiceRoleOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:serviceRole": "false"
+        }
+      }
+    },
+    {
+      "Sid": "GetEcrLoginToken",
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*"
+    },
+    {
+      "Sid": "PublishAndDeleteOnlyPreviewImages",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:BatchDeleteImage",
+        "ecr:BatchGetImage",
+        "ecr:CompleteLayerUpload",
+        "ecr:DescribeRepositories",
+        "ecr:InitiateLayerUpload",
+        "ecr:ListImages",
+        "ecr:PutImage",
+        "ecr:UploadLayerPart"
+      ],
+      "Resource": "arn:aws:ecr:<AWS_REGION>:<AWS_ACCOUNT_ID>:repository/hono-sam-go-service"
+    },
+    {
+      "Sid": "ReadAndDeleteOnlyPrStacks",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:DeleteStack",
+        "cloudformation:DescribeStacks"
+      ],
+      "Resource": "arn:aws:cloudformation:<AWS_REGION>:<AWS_ACCOUNT_ID>:stack/hono-sam-pr-*/*"
+    },
+    {
+      "Sid": "ReadCdkBootstrapVersion",
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:<AWS_REGION>:<AWS_ACCOUNT_ID>:parameter/cdk-bootstrap/hnb659fds/version"
+    },
+    {
+      "Sid": "AssumeOnlyThisAccountsCdkBootstrapRoles",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": [
+        "arn:aws:iam::<AWS_ACCOUNT_ID>:role/cdk-hnb659fds-deploy-role-<AWS_ACCOUNT_ID>-<AWS_REGION>",
+        "arn:aws:iam::<AWS_ACCOUNT_ID>:role/cdk-hnb659fds-file-publishing-role-<AWS_ACCOUNT_ID>-<AWS_REGION>",
+        "arn:aws:iam::<AWS_ACCOUNT_ID>:role/cdk-hnb659fds-image-publishing-role-<AWS_ACCOUNT_ID>-<AWS_REGION>",
+        "arn:aws:iam::<AWS_ACCOUNT_ID>:role/cdk-hnb659fds-lookup-role-<AWS_ACCOUNT_ID>-<AWS_REGION>"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,289 @@
+name: PR Preview CI
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+# Fork 和其他账号的 PR 只执行 CI；zdd-jgt 的同仓 PR 在 CI 通过后调用 main 上的可信部署工作流。
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  guard:
+    name: Branch / PR Guard
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_key: ${{ steps.context.outputs.deployment_key }}
+      db_schema: ${{ steps.context.outputs.db_schema }}
+      resource_suffix: ${{ steps.context.outputs.resource_suffix }}
+    steps:
+      - name: Validate branch and PR names
+        id: context
+        shell: bash
+        env:
+          BRANCH_NAME: ${{ github.head_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # 示例：feature-20260711。禁止斜杠、下划线和大写字母，避免资源名转换不一致。
+          if [[ ! "$BRANCH_NAME" =~ ^(feature|fix|chore|refactor|docs|test)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+            echo "分支名不符合规则，应类似 feature-20260711" >&2
+            exit 1
+          fi
+          if (( ${#BRANCH_NAME} > 40 )); then
+            echo "分支名不能超过 40 个字符，否则 Lambda 函数名会超长" >&2
+            exit 1
+          fi
+          if [[ "$PR_TITLE" != "$BRANCH_NAME"* ]]; then
+            echo "PR 标题必须以分支名开头，例如：$BRANCH_NAME: 增加个人介绍" >&2
+            exit 1
+          fi
+
+          # Header 使用连字符；PostgreSQL Schema 使用下划线；内部资源再附加 PR 编号。
+          echo "deployment_key=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+          echo "db_schema=${BRANCH_NAME//-/_}_pr_$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "resource_suffix=$BRANCH_NAME-pr-$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+  changes:
+    name: Detect changed components
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.detect.outputs.frontend }}
+      hono: ${{ steps.detect.outputs.hono }}
+      go: ${{ steps.detect.outputs.go }}
+      database: ${{ steps.detect.outputs.database }}
+      infra: ${{ steps.detect.outputs.infra }}
+      shared: ${{ steps.detect.outputs.shared }}
+    steps:
+      - name: Checkout complete history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect paths
+        id: detect
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION_NAME: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          changed_files="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+
+          frontend=false
+          hono=false
+          go=false
+          database=false
+          infra=false
+          shared=false
+
+          while IFS= read -r file; do
+            case "$file" in
+              frontend/*) frontend=true ;;
+            esac
+            case "$file" in
+              src/*|package.json|package-lock.json|tsconfig.json|template.yaml) hono=true ;;
+            esac
+            case "$file" in
+              go-service/*) go=true ;;
+            esac
+            case "$file" in
+              go-service/internal/database/migrations/*) database=true ;;
+            esac
+            case "$file" in
+              infra/*|.github/workflows/*|.github/scripts/*) infra=true ;;
+            esac
+            # 共享 Router 和 migration runner 不属于单个 PR Stack，不能伪装成已随 PR 部署。
+            case "$file" in
+              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/app.ts) shared=true ;;
+            esac
+          done <<< "$changed_files"
+
+          # PR 第一次创建或重新打开时，必须构建完整环境，不能只部署半套地址。
+          if [[ "$ACTION_NAME" == "opened" || "$ACTION_NAME" == "reopened" ]]; then
+            frontend=true
+            hono=true
+            go=true
+            database=true
+            infra=true
+          fi
+
+          for name in frontend hono go database infra shared; do
+            echo "$name=${!name}" >> "$GITHUB_OUTPUT"
+          done
+
+  shared-change-guard:
+    name: Report shared preview infrastructure
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report shared infrastructure deployment boundary
+        env:
+          SHARED_CHANGED: ${{ needs.changes.outputs.shared }}
+        run: |
+          if [[ "$SHARED_CHANGED" == "true" ]]; then
+            echo "::warning::共享 Router/CodeBuild 基础设施不能由单个 PR 环境隔离部署，本次将跳过自动部署。"
+            {
+              echo "## 共享基础设施需要手动部署"
+              echo
+              echo "本 PR 修改了共享 Router 或 CodeBuild migration Stack。CI 会继续验证，但不会把它冒充为单 PR 环境进行部署。"
+              echo "请审核、合并后再由管理员手动更新 \`shared\` / \`migrations\` Stack。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "本 PR 未修改共享 Router/CodeBuild 基础设施。"
+
+  frontend-ci:
+    name: Build frontend
+    needs: [guard, changes]
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --prefix frontend
+      - run: npm run build --prefix frontend
+
+  hono-ci:
+    name: Test Hono and Router
+    needs: [guard, changes]
+    if: needs.changes.outputs.hono == 'true' || needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run test:router
+      - run: npm run typecheck
+
+  go-ci:
+    name: Test Go service and migrations
+    needs: [guard, changes]
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.database == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-service/go.mod
+          cache-dependency-path: go-service/go.sum
+      - run: go -C ./go-service test ./...
+
+  infra-ci:
+    name: Validate CDK
+    needs: [guard, changes]
+    if: needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci --prefix infra
+      - run: npm --prefix infra run build
+      - run: npm --prefix infra run synth -- --quiet -c mode=shared
+      - name: Synthesize shared CodeBuild migration stack
+        run: |
+          npm --prefix infra run synth -- --quiet \
+            -c mode=migrations \
+            -c vpcId=vpc-00000000000000000 \
+            -c availabilityZones=ap-northeast-1a,ap-northeast-1c \
+            -c privateSubnetIds=subnet-00000000000000001,subnet-00000000000000002 \
+            -c privateSubnetRouteTableIds=rtb-00000000000000001,rtb-00000000000000002 \
+            -c databaseSecurityGroupId=sg-00000000000000001 \
+            -c databaseSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:test-AbCd12 \
+            -c databaseHost=example.cluster.local \
+            -c databaseName=hono_sam_learning
+      - name: Synthesize the actual per-PR stack shape
+        run: |
+          npm --prefix infra run synth -- --quiet \
+            -c mode=pr \
+            -c branchName=feature-ci-preview \
+            -c pullRequestNumber=123 \
+            -c vpcId=vpc-00000000000000000 \
+            -c availabilityZones=ap-northeast-1a,ap-northeast-1c \
+            -c privateSubnetIds=subnet-00000000000000001,subnet-00000000000000002 \
+            -c privateSubnetRouteTableIds=rtb-00000000000000001,rtb-00000000000000002 \
+            -c lambdaSecurityGroupId=sg-00000000000000001 \
+            -c goSecurityGroupId=sg-00000000000000002 \
+            -c ecsClusterName=hono-sam-cluster \
+            -c ecrRepositoryName=hono-sam-go-service \
+            -c goImageTag=ci-validation \
+            -c databaseSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:test-AbCd12 \
+            -c databaseHost=example.cluster.local \
+            -c databaseName=hono_sam_learning \
+            -c cloudMapNamespaceId=ns-00000000000000000 \
+            -c cloudMapNamespaceName=hono-sam.internal
+
+  plan:
+    name: Preview deployment plan
+    needs: [guard, changes, shared-change-guard, frontend-ci, hono-ci, go-ci, infra-ci]
+    if: always() && needs.guard.result == 'success' && needs.changes.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write plan summary
+        env:
+          DEPLOYMENT_KEY: ${{ needs.guard.outputs.deployment_key }}
+          DB_SCHEMA: ${{ needs.guard.outputs.db_schema }}
+          RESOURCE_SUFFIX: ${{ needs.guard.outputs.resource_suffix }}
+          FRONTEND: ${{ needs.changes.outputs.frontend }}
+          HONO: ${{ needs.changes.outputs.hono }}
+          GO_SERVICE: ${{ needs.changes.outputs.go }}
+          DATABASE: ${{ needs.changes.outputs.database }}
+          INFRA: ${{ needs.changes.outputs.infra }}
+          SHARED: ${{ needs.changes.outputs.shared }}
+        run: |
+          {
+            echo "## PR Preview CI 结果"
+            echo
+            echo "- Header/部署键：\`$DEPLOYMENT_KEY\`"
+            echo "- 数据库 Schema：\`$DB_SCHEMA\`"
+            echo "- 内部资源后缀：\`$RESOURCE_SUFFIX\`"
+            echo "- 前端变化：\`$FRONTEND\`"
+            echo "- Hono 变化：\`$HONO\`"
+            echo "- Go 变化：\`$GO_SERVICE\`"
+            echo "- 迁移变化：\`$DATABASE\`"
+            echo "- CDK/工作流变化：\`$INFRA\`"
+            echo "- 共享基础设施变化：\`$SHARED\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-preview:
+    name: Auto deploy trusted PR
+    needs: [guard, changes, shared-change-guard, frontend-ci, hono-ci, go-ci, infra-ci]
+    if: >-
+      always() &&
+      needs.guard.result == 'success' &&
+      needs.changes.result == 'success' &&
+      needs.shared-change-guard.result == 'success' &&
+      needs.changes.outputs.shared != 'true' &&
+      (needs.frontend-ci.result == 'success' || needs.frontend-ci.result == 'skipped') &&
+      (needs.hono-ci.result == 'success' || needs.hono-ci.result == 'skipped') &&
+      (needs.go-ci.result == 'success' || needs.go-ci.result == 'skipped') &&
+      (needs.infra-ci.result == 'success' || needs.infra-ci.result == 'skipped') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'zdd-jgt' &&
+      github.actor == 'zdd-jgt'
+    uses: zdd-jgt/hono-sam-aws-learning/.github/workflows/_preview-deploy.yml@main
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      expected_sha: ${{ github.event.pull_request.head.sha }}
+      force_full: >-
+        ${{ github.event.action == 'opened' ||
+            github.event.action == 'reopened' ||
+            github.event.action == 'ready_for_review' }}
+    secrets: inherit

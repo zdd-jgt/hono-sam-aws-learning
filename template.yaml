@@ -1,226 +1,122 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Hono GitHub Profile API deployed with AWS SAM
+Description: Hono public API that calls the private Go data service through Cloud Map
+
+# 网络、RDS、ECS、Cloud Map 和安全组已经手动创建。
+# 这个 SAM 模板只管理 Hono Lambda 和它的 HTTP API，避免重复创建付费资源。
 
 Globals:
   Function:
-    Runtime: nodejs20.x
+    # Node.js 20 已进入 Lambda 弃用阶段，新部署使用仍受支持的 Node.js 24。
+    Runtime: nodejs24.x
     Timeout: 15
     MemorySize: 256
 
 Parameters:
-  DatabaseSecretArn:
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: 手动创建的两个私有子网 ID，用英文逗号分隔
+
+  LambdaSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: 手动创建的 hono-sam-lambda-sg 安全组 ID
+
+  GoServiceBaseUrl:
     Type: String
-    Description: ARN of the RDS database secret in AWS Secrets Manager
-  DatabaseHost:
+    Default: http://go.hono-sam.internal:8080
+    Description: Cloud Map 中 Go 数据服务的私有 DNS 地址
+
+  GoServiceTimeoutMs:
+    Type: Number
+    Default: 5000
+    MinValue: 100
+    MaxValue: 10000
+    Description: Hono 调用 Go 服务的超时毫秒数
+
+  FrontendAllowedOrigin:
     Type: String
-    Description: RDS PostgreSQL endpoint hostname
-  DatabasePort:
-    Type: String
-    Default: '5432'
-    Description: RDS PostgreSQL port
-  DatabaseName:
-    Type: String
-    Default: appdb
-    Description: PostgreSQL database name
+    Default: http://localhost:5173
+    Description: 允许调用 HTTP API 的前端 Origin，部署 Cloudflare Pages 后改为实际站点地址
 
 Resources:
-  AppVpc:
-    Type: AWS::EC2::VPC
+  PublicHttpApi:
+    Type: AWS::Serverless::HttpApi
     Properties:
-      CidrBlock: 10.0.0.0/16
-      EnableDnsSupport: true
-      EnableDnsHostnames: true
-      Tags:
-        - Key: Name
-          Value: hono-sam-vpc
-  AppInternetGateway:
-    Type: AWS::EC2::InternetGateway
-    Properties:
-      Tags:
-        - Key: Name
-          Value: hono-sam-igw
-
-  AppVpcGatewayAttachment:
-    Type: AWS::EC2::VPCGatewayAttachment
-    Properties:
-      VpcId: !Ref AppVpc
-      InternetGatewayId: !Ref AppInternetGateway
-
-  PublicSubnet:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref AppVpc
-      CidrBlock: 10.0.0.0/24
-      AvailabilityZone: !Select [0, !GetAZs '']
-      MapPublicIpOnLaunch: true
-      Tags:
-        - Key: Name
-          Value: hono-sam-public-subnet
-
-  PrivateSubnetA:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref AppVpc
-      CidrBlock: 10.0.1.0/24
-      AvailabilityZone: !Select [0, !GetAZs '']
-      Tags:
-        - Key: Name
-          Value: hono-sam-private-subnet-a
-
-  PrivateSubnetB:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref AppVpc
-      CidrBlock: 10.0.2.0/24
-      AvailabilityZone: !Select [1, !GetAZs '']
-      Tags:
-        - Key: Name
-          Value: hono-sam-private-subnet-b
-
-  NatElasticIp:
-    Type: AWS::EC2::EIP
-    DependsOn: AppVpcGatewayAttachment
-    Properties:
-      Domain: vpc
-      Tags:
-        - Key: Name
-          Value: hono-sam-nat-eip
-
-  NatGateway:
-    Type: AWS::EC2::NatGateway
-    Properties:
-      AllocationId: !GetAtt NatElasticIp.AllocationId
-      SubnetId: !Ref PublicSubnet
-      Tags:
-        - Key: Name
-          Value: hono-sam-nat-gateway
-
-  PublicRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref AppVpc
-      Tags:
-        - Key: Name
-          Value: hono-sam-public-rt
-
-  PublicDefaultRoute:
-    Type: AWS::EC2::Route
-    DependsOn: AppVpcGatewayAttachment
-    Properties:
-      RouteTableId: !Ref PublicRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      GatewayId: !Ref AppInternetGateway
-
-  PublicSubnetRouteTableAssociation:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PublicSubnet
-      RouteTableId: !Ref PublicRouteTable
-
-  PrivateRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref AppVpc
-      Tags:
-        - Key: Name
-          Value: hono-sam-private-rt
-
-  PrivateDefaultRoute:
-    Type: AWS::EC2::Route
-    Properties:
-      RouteTableId: !Ref PrivateRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGateway
-
-  PrivateSubnetARouteTableAssociation:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PrivateSubnetA
-      RouteTableId: !Ref PrivateRouteTable
-
-  PrivateSubnetBRouteTableAssociation:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PrivateSubnetB
-      RouteTableId: !Ref PrivateRouteTable
-
-  LambdaSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Security group for Hono Lambda
-      VpcId: !Ref AppVpc
-      SecurityGroupEgress:
-        - IpProtocol: -1
-          CidrIp: 0.0.0.0/0
-      Tags:
-        - Key: Name
-          Value: hono-sam-lambda-sg
-
-  DatabaseSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Security group for PostgreSQL RDS
-      VpcId: !Ref AppVpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 5432
-          ToPort: 5432
-          SourceSecurityGroupId: !Ref LambdaSecurityGroup
-      Tags:
-        - Key: Name
-          Value: hono-sam-db-sg
+      StageName: '$default'
+      # Cloudflare Pages 与 API Gateway 是跨域访问，只允许指定的前端 Origin。
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref FrontendAllowedOrigin
+        AllowHeaders:
+          - Content-Type
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+        MaxAge: '600'
 
   HonoApiFunction:
     Type: AWS::Serverless::Function
     Properties:
-      Environment:
-        Variables:
-          DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
-          DB_HOST: !Ref DatabaseHost
-          DB_PORT: !Ref DatabasePort
-          DB_NAME: !Ref DatabaseName
-          DB_SSL: 'true'
-          AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
       CodeUri: .
       Handler: src/lambda.handler
       Architectures:
         - arm64
+
+      # 当前 AWS 账户的 Lambda 区域并发额度较低，不设置函数预留并发。
+      # 否则会使账户剩余的非预留并发低于 AWS 要求的最小值，导致部署失败。
+
+      Environment:
+        Variables:
+          # Lambda 不再获取数据库 Secret，所有数据访问都交给 Go。
+          GO_SERVICE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_SERVICE_TIMEOUT_MS: !Ref GoServiceTimeoutMs
+          AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+
       VpcConfig:
+        # Lambda 进入手动创建的私有子网，才能解析 Cloud Map 私有 DNS。
         SecurityGroupIds:
-          - !Ref LambdaSecurityGroup
-        SubnetIds:
-          - !Ref PrivateSubnetA
-          - !Ref PrivateSubnetB
+          - !Ref LambdaSecurityGroupId
+        SubnetIds: !Ref PrivateSubnetIds
+
       Policies:
+        # 仅保留写入 CloudWatch Logs 和管理 Lambda VPC 网卡的基础权限。
+        # 这里故意没有 Secrets Manager 或 RDS 权限。
         - AWSLambdaBasicExecutionRole
         - AWSLambdaVPCAccessExecutionRole
-        - Statement:
-            - Effect: Allow
-              Action:
-                - secretsmanager:GetSecretValue
-              Resource: !Sub '${DatabaseSecretArn}*'
+
       Events:
         ApiRoot:
           Type: HttpApi
           Properties:
+            ApiId: !Ref PublicHttpApi
             Path: /
             Method: ANY
+            PayloadFormatVersion: '2.0'
         ApiProxy:
           Type: HttpApi
           Properties:
+            ApiId: !Ref PublicHttpApi
             Path: /{proxy+}
             Method: ANY
+            PayloadFormatVersion: '2.0'
+
     Metadata:
       BuildMethod: esbuild
       BuildProperties:
         EntryPoints:
           - src/lambda.ts
         Minify: true
-        Target: es2020
+        Target: es2022
         Sourcemap: true
 
 Outputs:
   ApiUrl:
-    Description: API Gateway endpoint URL
-    Value: !Sub 'https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+    Description: Cloudflare Pages 前端需要配置的 Hono HTTP API 根地址
+    Value: !Sub 'https://${PublicHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+
+  LambdaFunctionName:
+    Description: Hono Lambda 函数名称
+    Value: !Ref HonoApiFunction

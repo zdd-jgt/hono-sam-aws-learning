@@ -1,16 +1,18 @@
 # Hono SAM AWS Learning
 
-这是一个用于学习 Serverless 后端开发和 AWS 部署流程的示例项目。项目使用 Hono 开发 API 和简单页面，通过 GitHub Personal Access Token 获取 GitHub 用户信息，并使用 Drizzle ORM 将数据保存到 PostgreSQL。项目同时支持本地运行和通过 AWS SAM 部署到 AWS Lambda。
+这是一个用于学习后端开发和 AWS 部署流程的示例项目。Hono 负责公网 API、GitHub 调用和请求编排，Go 负责全部数据库操作；前端不会直接访问 Go。Hono 通过 AWS SAM 部署到 Lambda，Go 运行在 VPC 内的 ECS Fargate，并通过 Cloud Map 被 Lambda 发现。
 
 ## 项目目标
 
 本项目用于理解以下内容：
 
 - 使用 Hono 开发 TypeScript API
+- 使用 Go 标准库开发 VPC 内部数据 API
 - 使用页面表单提交 GitHub Token
 - 后端调用 GitHub API 获取用户信息
 - 使用 PostgreSQL 保存数据
-- 使用 Drizzle ORM 完成数据库 CRUD
+- 使用 Go + pgx 完成数据库 CRUD
+- 使用 Go 内置的版本化 migration 管理数据库结构
 - 使用 Docker 在本地运行 PostgreSQL
 - 使用 AWS SAM 构建和部署 Lambda
 - 理解 API Gateway、Lambda、VPC、私有子网、公有子网、NAT Gateway、安全组等 AWS 概念
@@ -20,12 +22,11 @@
 - **Node.js**：JavaScript / TypeScript 运行环境
 - **TypeScript**：带类型检查的 JavaScript
 - **Hono**：轻量级 Web 框架，用于开发 API 和页面
+- **Go**：实现私有数据服务并独占 PostgreSQL 访问
+- **pgx**：Go 服务使用的 PostgreSQL 驱动和连接池
 - **@hono/node-server**：本地运行 Hono 服务
 - **hono/aws-lambda**：让 Hono 应用适配 AWS Lambda
 - **PostgreSQL**：关系型数据库
-- **Drizzle ORM**：TypeScript 数据库 ORM，用代码操作 PostgreSQL
-- **drizzle-kit**：Drizzle 的迁移工具，用于生成和执行数据库 migration
-- **postgres**：Node.js PostgreSQL 驱动
 - **Docker**：本地运行 PostgreSQL 容器
 - **AWS SAM**：Serverless Application Model，用于构建和部署 Lambda/API Gateway 等资源
 - **esbuild**：将 TypeScript 打包成 Lambda 可运行的 JavaScript
@@ -95,10 +96,11 @@ GET    /profiles
 GET    /profiles/:id
 POST   /profiles
 PATCH  /profiles/:id
+POST   /profiles/:id/introduction
 DELETE /profiles/:id
 ```
 
-这些接口用于对 `github_profiles` 表进行新增、查询、修改和删除。
+这些公网接口都由 Hono 提供。Hono 再调用 Go 的 `/internal/*`，由 Go 完成实际数据库操作。
 
 ## 数据库表
 
@@ -117,6 +119,7 @@ login       GitHub 用户名
 name        GitHub 昵称
 avatar_url  GitHub 头像地址
 html_url    GitHub 主页地址
+introduction 个人介绍
 created_at  创建时间
 updated_at  更新时间
 ```
@@ -128,14 +131,12 @@ updated_at  更新时间
 ├── src/
 │   ├── app.ts          # Hono 应用和所有路由
 │   ├── local.ts        # 本地开发入口
-│   ├── lambda.ts       # AWS Lambda 入口
-│   └── db/
-│       ├── client.ts   # Drizzle 数据库连接
-│       └── schema.ts   # 数据库表结构
-├── drizzle/            # Drizzle migration 文件
-├── drizzle.config.ts   # Drizzle 配置
+│   └── lambda.ts       # AWS Lambda 入口
+├── go-service/         # 数据库 CRUD、版本化 migration 和内部 API
+├── frontend/           # React + TypeScript + Vite 前端
 ├── template.yaml       # AWS SAM 模板
-├── samconfig.toml      # SAM 部署配置
+├── samconfig.toml      # 可提交的通用 SAM 部署配置
+├── samconfig.local.example.toml # 当前 AWS 环境配置示例
 ├── package.json
 ├── learning-steps.md   # 学习步骤记录
 └── study-notes.md      # 学习笔记
@@ -163,6 +164,11 @@ docker start hono-sam-postgres
 
 ```env
 DATABASE_URL=postgres://app_user:app_password@localhost:5432/hono_sam_learning
+DB_SCHEMA=public
+GO_SERVICE_BASE_URL=http://localhost:3001
+GO_SERVICE_TIMEOUT_MS=5000
+GO_PORT=3001
+GO_DB_MAX_CONNECTIONS=10
 ```
 
 不要把 `.env` 提交到 GitHub。
@@ -173,14 +179,22 @@ DATABASE_URL=postgres://app_user:app_password@localhost:5432/hono_sam_learning
 npm install
 ```
 
-### 4. 执行数据库迁移
+### 4. 执行本地 migration
 
 ```bash
-npm run db:generate
 npm run db:migrate
 ```
 
-### 5. 启动本地服务
+云上由 VPC 内的 CodeBuild 执行 migration；本地开发先运行同一个 Go migration
+命令，确保数据库结构已经准备好。
+
+### 5. 启动 Go 数据服务
+
+```bash
+npm run dev:go
+```
+
+### 6. 启动 Hono
 
 ```bash
 npm run dev
@@ -192,6 +206,8 @@ npm run dev
 http://localhost:3000
 ```
 
+Hono 默认运行在 `3000`，并通过 `GO_SERVICE_BASE_URL` 调用运行在 `3001` 的 Go。详细说明见 `go-service/README.md`。
+
 ## 常用命令
 
 ```bash
@@ -201,16 +217,16 @@ npm run dev
 启动本地 Hono 服务。
 
 ```bash
-npm run db:generate
+npm run dev:go
 ```
 
-根据 Drizzle schema 生成数据库 migration。
+启动本地 Go 服务。
 
 ```bash
 npm run db:migrate
 ```
 
-将 migration 执行到 PostgreSQL。
+在本地 PostgreSQL 中执行尚未应用的 Go migration。
 
 ```bash
 sam build
@@ -219,29 +235,29 @@ sam build
 使用 AWS SAM 构建 Lambda 部署产物。
 
 ```bash
-sam deploy
+cp samconfig.local.example.toml samconfig.local.toml
 ```
 
-将项目部署到 AWS。
+首次部署前复制本地配置示例，并在 `samconfig.local.toml` 中填写当前 AWS
+账号的私有子网、安全组和前端地址。该文件已被 `.gitignore` 忽略。
+
+```bash
+sam deploy --config-file samconfig.local.toml
+```
+
+使用本地环境参数将项目部署到 AWS。`samconfig.toml` 只保存团队可共享的
+通用设置；直接执行 `sam deploy` 不会带入当前账号的具体资源 ID。
 
 ## AWS 架构
 
-当前 SAM 模板包含以下 AWS 资源：
+当前 `template.yaml` 只管理：
 
 - API Gateway HTTP API
 - AWS Lambda
-- VPC
-- 1 个公有子网
-- 2 个私有子网
-- Internet Gateway
-- NAT Gateway
-- Elastic IP
-- 公有路由表
-- 私有路由表
-- Lambda Security Group
-- Database Security Group
 
-当前模板已经准备了 VPC 和数据库安全组，但 RDS PostgreSQL 和 Secrets Manager 还可以作为后续步骤继续添加。
+VPC、子网、NAT Gateway、安全组、RDS、Secrets Manager、ECR、ECS 和 Cloud Map
+当前是手工创建的共享基础设施。PR migration 使用单独部署一次的共享 CodeBuild
+项目，详细清理边界见 `server.md`。
 
 目标云上架构：
 
@@ -250,9 +266,17 @@ Browser
   -> API Gateway
   -> Lambda in private subnets
       -> GitHub API through NAT Gateway
-      -> RDS PostgreSQL in private subnets
+      -> Go ECS through Cloud Map
+          -> RDS PostgreSQL in private subnets
+          -> Secrets Manager for DB credentials
+
+GitHub Actions
+  -> CodeBuild in private subnets
       -> Secrets Manager for DB credentials
+      -> run Go migration against RDS before ECS deployment
 ```
+
+PR 临时环境的目标架构、按目录构建规则和自动销毁边界见 `docs/pr-preview-environments.md`。
 
 ## 费用提醒
 
@@ -264,6 +288,8 @@ Browser
 - **Secrets Manager**：按 Secret 数量和 API 调用计费
 - **API Gateway**：按请求量计费
 - **Lambda**：按请求次数和执行时间计费
+- **ECS Fargate**：运行中的 Go Task 按 CPU 和内存计费
+- **CodeBuild**：执行 PR migration 和 Schema 清理时按构建时长计费
 - **CloudWatch Logs**：按日志写入和存储计费
 
 如果只是临时学习，部署后不用时应及时删除 AWS Stack，避免 NAT Gateway 或 RDS 持续计费。
@@ -279,9 +305,8 @@ Browser
 
 ## 后续可继续完成的内容
 
-- 使用 SAM 创建 RDS PostgreSQL
-- 使用 AWS Secrets Manager 保存数据库凭证
-- Lambda 从 Secrets Manager 读取数据库连接信息
-- Lambda 连接 VPC 内的 RDS PostgreSQL
-- 使用 GitHub Actions + AWS OIDC 自动部署
+- 在 GitHub 和 AWS 控制台配置 OIDC、Environment Variables/Secrets，启用已准备的 PR 自动部署
+- 增加定时兜底清理，处理工作流异常时遗留的 PR 资源
+- 为 PR Pages 项目绑定 `pr-<number>.preview.zjdgr.xyz` 自定义域名
+- 为公网写接口增加认证
 - 收敛 IAM 权限，避免长期使用 AdministratorAccess

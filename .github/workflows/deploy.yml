@@ -1,9 +1,7 @@
 name: Deploy Hono SAM API
 
 on:
-  push:
-    branches:
-      - main
+  # 正式环境也只允许人工从 Actions 页面启动，push 到 main 不再自动部署。
   workflow_dispatch:
 
 permissions:

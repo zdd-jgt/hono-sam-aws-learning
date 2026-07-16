@@ -1,0 +1,35 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "OnlyOwnerTrustedPreviewWorkflows",
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:zdd-jgt/hono-sam-aws-learning:environment:preview",
+          "token.actions.githubusercontent.com:actor": "zdd-jgt",
+          "token.actions.githubusercontent.com:actor_id": "<GITHUB_ACTOR_ID>",
+          "token.actions.githubusercontent.com:repository": "zdd-jgt/hono-sam-aws-learning",
+          "token.actions.githubusercontent.com:repository_id": "<GITHUB_REPOSITORY_ID>",
+          "token.actions.githubusercontent.com:repository_owner_id": "<GITHUB_REPOSITORY_OWNER_ID>",
+          "token.actions.githubusercontent.com:environment": "preview"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:ref": [
+            "refs/heads/main",
+            "refs/pull/*/merge"
+          ],
+          "token.actions.githubusercontent.com:job_workflow_ref": [
+            "zdd-jgt/hono-sam-aws-learning/.github/workflows/_preview-deploy.yml@refs/heads/main",
+            "zdd-jgt/hono-sam-aws-learning/.github/workflows/_preview-destroy.yml@refs/heads/main"
+          ]
+        }
+      }
+    }
+  ]
+}
