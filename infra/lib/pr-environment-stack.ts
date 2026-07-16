@@ -209,5 +209,6 @@ export class PrEnvironmentStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'DatabaseSchema', { value: names.databaseSchema })
     new cdk.CfnOutput(this, 'HonoFunctionName', { value: honoFunction.functionName })
     new cdk.CfnOutput(this, 'GoServiceName', { value: goService.serviceName })
+    new cdk.CfnOutput(this, 'GoImageTag', { value: props.goImageTag })
   }
 }

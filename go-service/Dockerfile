@@ -41,4 +41,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -qO- http://127.0.0.1:8080/internal/health >/dev/null || exit 1
 
+# 数据库 migration 已由 CodeBuild 接管，ECS 镜像只运行长期 Go 服务。
 ENTRYPOINT ["./go-service"]

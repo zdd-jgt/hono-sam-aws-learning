@@ -12,7 +12,7 @@ import (
 )
 
 // migrate 是给 CodeBuild 使用的一次性命令：执行成功后进程立即退出。
-// 示例：DB_SCHEMA=feature_20260711 go run ./cmd/migrate
+// 示例：DB_SCHEMA=feature_20260711_pr_101 go run ./cmd/migrate
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

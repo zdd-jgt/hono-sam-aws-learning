@@ -15,7 +15,13 @@ GO_SERVICE_BASE_URL=http://localhost:3001
 GO_SERVICE_TIMEOUT_MS=5000
 ```
 
-启动 Go；服务会自动执行尚未应用的版本化 migration：
+先执行版本化 migration：
+
+```bash
+npm run db:migrate
+```
+
+再启动 Go：
 
 ```bash
 npm run dev:go
@@ -45,7 +51,14 @@ POST   /internal/profiles/:id/introduction
 
 ## 数据库 migration
 
-migration 位于 `internal/database/migrations`，按文件名顺序执行。Go 会使用 PostgreSQL advisory lock 防止多个 ECS Task 同时迁移，并将已执行版本记录到 `_go_schema_migrations`。新增结构变更时创建新的 SQL 文件，不要修改已经部署过的 migration。
+migration 位于 `internal/database/migrations`，按文件名顺序执行。Go 会使用
+PostgreSQL advisory lock 防止多个任务同时迁移，并将已执行版本记录到
+`_go_schema_migrations`。新增结构变更时创建新的 SQL 文件，不要修改已经部署过的
+migration。
+
+云上由 VPC 内的共享 CodeBuild 项目运行 `go run ./cmd/migrate`，完成后才更新 ECS
+Service。ECS 中长期运行的 Go 服务不再负责修改数据库结构。PR 关闭时 CodeBuild
+运行 `go run ./cmd/drop-schema` 删除该 PR 的独立 Schema。
 
 ## AWS 数据库配置
 
@@ -63,6 +76,12 @@ GO_PORT=8080
 GO_DB_MAX_CONNECTIONS=10
 ```
 
-`DB_NAME` 必须由 Secret 的 `dbname`/`database` 字段或环境变量明确提供，避免不同环境误连到同一个数据库。`DB_SCHEMA` 默认是 `public`；PR 环境使用 `pr_123` 这样的名称隔离数据。Go 通过 ECS Task Role 调用 Secrets Manager，不在代码或日志中保存数据库密码。GitHub Token 只由 Hono 使用，不会发送到 Go。
+`DB_NAME` 必须由 Secret 的 `dbname`/`database` 字段或环境变量明确提供，避免不同
+环境误连到同一个数据库。`DB_SCHEMA` 默认是 `public`；PR 环境使用分支名转换后的
+独立名称。长期 Go 服务通过 ECS Task Role、migration 通过 CodeBuild Service Role
+调用 Secrets Manager，不在代码或日志中保存数据库密码。GitHub Token 只由 Hono
+使用，不会发送到 Go。
 
-ECS、Cloud Map、IAM、RDS 和安全组目前是手工创建的共享基础设施，不由 `template.yaml` 管理。
+ECS、Cloud Map、RDS 和主要安全组目前是手工创建的共享基础设施，不由
+`template.yaml` 管理；PR migration 的 CodeBuild、Service Role 和专用安全组由
+`infra` 下的 CDK Stack 管理。

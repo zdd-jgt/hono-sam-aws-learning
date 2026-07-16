@@ -1,0 +1,22 @@
+name: Destroy PR Preview (manual fallback)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 要清理的已关闭 PR 编号
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  destroy:
+    name: Destroy manual preview
+    uses: zdd-jgt/hono-sam-aws-learning/.github/workflows/_preview-destroy.yml@main
+    with:
+      pr_number: ${{ inputs.pr_number }}
+    secrets: inherit

@@ -179,15 +179,22 @@ GO_DB_MAX_CONNECTIONS=10
 npm install
 ```
 
-### 4. 启动 Go 数据服务
+### 4. 执行本地 migration
+
+```bash
+npm run db:migrate
+```
+
+云上由 VPC 内的 CodeBuild 执行 migration；本地开发先运行同一个 Go migration
+命令，确保数据库结构已经准备好。
+
+### 5. 启动 Go 数据服务
 
 ```bash
 npm run dev:go
 ```
 
-Go 启动时会自动执行 `go-service/internal/database/migrations` 中尚未应用的版本。
-
-### 5. 启动 Hono
+### 6. 启动 Hono
 
 ```bash
 npm run dev
@@ -216,6 +223,12 @@ npm run dev:go
 启动本地 Go 服务。
 
 ```bash
+npm run db:migrate
+```
+
+在本地 PostgreSQL 中执行尚未应用的 Go migration。
+
+```bash
 sam build
 ```
 
@@ -242,7 +255,9 @@ sam deploy --config-file samconfig.local.toml
 - API Gateway HTTP API
 - AWS Lambda
 
-VPC、子网、NAT Gateway、安全组、RDS、Secrets Manager、ECR、ECS 和 Cloud Map 当前是手工创建的共享基础设施，详细清理边界见 `server.md`。
+VPC、子网、NAT Gateway、安全组、RDS、Secrets Manager、ECR、ECS 和 Cloud Map
+当前是手工创建的共享基础设施。PR migration 使用单独部署一次的共享 CodeBuild
+项目，详细清理边界见 `server.md`。
 
 目标云上架构：
 
@@ -254,6 +269,11 @@ Browser
       -> Go ECS through Cloud Map
           -> RDS PostgreSQL in private subnets
           -> Secrets Manager for DB credentials
+
+GitHub Actions
+  -> CodeBuild in private subnets
+      -> Secrets Manager for DB credentials
+      -> run Go migration against RDS before ECS deployment
 ```
 
 PR 临时环境的目标架构、按目录构建规则和自动销毁边界见 `docs/pr-preview-environments.md`。
@@ -269,6 +289,7 @@ PR 临时环境的目标架构、按目录构建规则和自动销毁边界见 `
 - **API Gateway**：按请求量计费
 - **Lambda**：按请求次数和执行时间计费
 - **ECS Fargate**：运行中的 Go Task 按 CPU 和内存计费
+- **CodeBuild**：执行 PR migration 和 Schema 清理时按构建时长计费
 - **CloudWatch Logs**：按日志写入和存储计费
 
 如果只是临时学习，部署后不用时应及时删除 AWS Stack，避免 NAT Gateway 或 RDS 持续计费。
@@ -284,7 +305,8 @@ PR 临时环境的目标架构、按目录构建规则和自动销毁边界见 `
 
 ## 后续可继续完成的内容
 
-- 使用 GitHub Actions + AWS OIDC 自动部署 PR 临时环境
-- 使用 AWS CDK 管理 AWS 应用资源，使用 Wrangler 或 Cloudflare API 管理预览前端
+- 在 GitHub 和 AWS 控制台配置 OIDC、Environment Variables/Secrets，启用已准备的 PR 自动部署
+- 增加定时兜底清理，处理工作流异常时遗留的 PR 资源
+- 为 PR Pages 项目绑定 `pr-<number>.preview.zjdgr.xyz` 自定义域名
 - 为公网写接口增加认证
 - 收敛 IAM 权限，避免长期使用 AdministratorAccess

@@ -1,0 +1,73 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RunOnlySharedPreviewDatabaseProject",
+      "Effect": "Allow",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "ForAllValues:StringEquals": {
+          "codebuild:environment.environmentVariables.name": [
+            "PREVIEW_OPERATION",
+            "SOURCE_SHA",
+            "DB_SCHEMA"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "MonitorAndStopSharedPreviewDatabaseBuilds",
+      "Effect": "Allow",
+      "Action": [
+        "codebuild:BatchGetBuilds",
+        "codebuild:StopBuild"
+      ],
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database"
+    },
+    {
+      "Sid": "DenyBuildspecOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:source.buildspec": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyBuildImageOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:environment.image": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyPrivilegedModeOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:environment.privilegedMode": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyServiceRoleOverride",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:<AWS_REGION>:<AWS_ACCOUNT_ID>:project/hono-sam-preview-database",
+      "Condition": {
+        "Null": {
+          "codebuild:serviceRole": "false"
+        }
+      }
+    }
+  ]
+}

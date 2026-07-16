@@ -20,7 +20,8 @@ export function createPreviewNames(branchName: string, pullRequestNumber: number
 
   return {
     deploymentKey,
-    databaseSchema: deploymentKey.replaceAll('-', '_'),
+    // Schema 必须带 PR 编号。同一分支名被新 PR 复用时，旧 PR 的延迟清理不会误删新 Schema。
+    databaseSchema: `${deploymentKey.replaceAll('-', '_')}_pr_${pullRequestNumber}`,
     resourceSuffix: `${deploymentKey}-pr-${pullRequestNumber}`,
     // Router 使用同一公式计算这个名称，因此这里不能擅自加 PR 编号。
     lambdaFunctionName: `hono-sam-preview-${deploymentKey}-api`,

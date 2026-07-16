@@ -1,43 +1,63 @@
-name: Authorized PR Preview Deployment
+name: Trusted PR Preview Deployment
 
 on:
   workflow_call:
     inputs:
       pr_number:
-        description: 要检查并部署的 PR 编号
+        description: 要部署的 PR 编号
         required: true
         type: string
+      expected_sha:
+        description: 自动触发时预期的 PR Head SHA；手动触发可以留空
+        required: false
+        default: ''
+        type: string
+      force_full:
+        description: 是否忽略上次部署状态并完整部署
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   id-token: write
 
+# 同一个 PR 的部署必须串行，避免两个 CDK 更新同时修改一个 Stack。
+concurrency:
+  group: trusted-pr-preview-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
 jobs:
-  authorize:
-    name: Validate owner, PR and OIDC claims
+  prepare:
+    name: Validate PR and detect incremental changes
     runs-on: ubuntu-latest
-    # 必须先在 GitHub Settings -> Environments 中创建并保护 preview。
-    environment: preview
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
+      branch_name: ${{ steps.pr.outputs.branch_name }}
+      deployment_key: ${{ steps.pr.outputs.deployment_key }}
+      db_schema: ${{ steps.pr.outputs.db_schema }}
+      project_name: ${{ steps.pr.outputs.project_name }}
+      previous_sha: ${{ steps.pr.outputs.previous_sha }}
+      frontend: ${{ steps.changes.outputs.frontend }}
+      hono: ${{ steps.changes.outputs.hono }}
+      go: ${{ steps.changes.outputs.go }}
+      database: ${{ steps.changes.outputs.database }}
+      infra: ${{ steps.changes.outputs.infra }}
+      shared: ${{ steps.changes.outputs.shared }}
+      backend: ${{ steps.changes.outputs.backend }}
+      deploy_required: ${{ steps.changes.outputs.deploy_required }}
     steps:
-      - name: Validate manual dispatcher and PR
+      - name: Validate trusted owner PR
         id: pr
         uses: actions/github-script@v8
         env:
           PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         with:
           script: |
             const authorizedActor = 'zdd-jgt'
-            if (context.actor !== authorizedActor) {
-              core.setFailed(`只有 ${authorizedActor} 可以手动部署 PR 预览环境`)
-              return
-            }
-            if (context.ref !== 'refs/heads/main') {
-              core.setFailed('手动部署工作流必须从 main 分支运行')
-              return
-            }
-
-            // workflow_dispatch 输入只从环境变量读取，不能直接插入 JavaScript 源码。
             const pullNumber = Number.parseInt(process.env.PR_NUMBER_INPUT ?? '', 10)
             if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) {
               core.setFailed('pr_number 必须是正整数')
@@ -52,21 +72,21 @@ jobs:
             const currentRepository = `${context.repo.owner}/${context.repo.repo}`
             const branchPattern = /^(feature|fix|chore|refactor|docs|test)-[a-z0-9]+(?:-[a-z0-9]+)*$/
 
-            if (pull.state !== 'open') {
-              core.setFailed(`PR #${pullNumber} 不是打开状态`)
+            // 公开仓库只允许仓库所有者自己的同仓分支自动部署。
+            if (context.actor !== authorizedActor || pull.user?.login !== authorizedActor) {
+              core.setFailed(`只有 ${authorizedActor} 创建并触发的 PR 可以部署`)
               return
             }
-            if (pull.draft) {
-              core.setFailed(`PR #${pullNumber} 仍是 Draft，不能部署`)
+            if (pull.state !== 'open' || pull.draft) {
+              core.setFailed(`PR #${pullNumber} 必须处于打开且非 Draft 状态`)
               return
             }
             if (pull.base.ref !== 'main') {
               core.setFailed(`PR #${pullNumber} 必须合并到 main`)
               return
             }
-            // 公开仓库的 Fork PR 只能跑无权限 CI，不能把外部代码直接放进共享 VPC/RDS。
             if (pull.head.repo?.full_name !== currentRepository) {
-              core.setFailed('Fork PR 禁止部署；请审查后由管理员复制到本仓库分支')
+              core.setFailed('Fork PR 禁止部署，只允许当前仓库的分支')
               return
             }
             if (!branchPattern.test(pull.head.ref) || pull.head.ref.length > 40) {
@@ -78,67 +98,467 @@ jobs:
               return
             }
 
-            core.setOutput('head_sha', pull.head.sha)
-            core.setOutput('branch_name', pull.head.ref)
-            core.setOutput('deployment_key', pull.head.ref)
-            core.setOutput('db_schema', pull.head.ref.replaceAll('-', '_'))
-            core.info(`已授权 PR #${pullNumber}: ${pull.head.ref}@${pull.head.sha}`)
-
-      - name: Read safe OIDC claims
-        id: oidc
-        uses: actions/github-script@v8
-        with:
-          script: |
-            // 只解析并输出非敏感 claims，绝不打印完整 OIDC Token。
-            const token = await core.getIDToken('sts.amazonaws.com')
-            const segments = token.split('.')
-            if (segments.length !== 3) {
-              core.setFailed('GitHub 返回的 OIDC Token 格式无效')
+            const expectedSha = (process.env.EXPECTED_SHA ?? '').trim()
+            if (expectedSha && expectedSha !== pull.head.sha) {
+              core.setFailed(`PR 已更新：预期 ${expectedSha}，当前 ${pull.head.sha}`)
               return
             }
 
-            const claims = JSON.parse(Buffer.from(segments[1], 'base64url').toString('utf8'))
-            const safeKeys = [
-              'aud',
-              'sub',
-              'actor',
-              'actor_id',
-              'repository',
-              'repository_id',
-              'repository_owner_id',
-              'environment',
-              'ref',
-              'workflow',
-              'job_workflow_ref',
-            ]
-            for (const key of safeKeys) {
-              const value = String(claims[key] ?? '<missing>')
-              core.info(`${key}=${value}`)
-              core.setOutput(key, value)
+            // 从机器人评论读取上一次真正部署成功的 SHA，用于增量判断。
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pullNumber,
+              per_page: 100,
+            })
+            const statePattern = /<!-- hono-sam-preview-state:(\{.*\}) -->/
+            let previousSha = ''
+            for (const comment of comments) {
+              // 只信任 GitHub Actions 自己写入的状态，普通 PR 评论不能伪造已部署 SHA。
+              if (comment.user?.login !== 'github-actions[bot]') continue
+              const match = comment.body?.match(statePattern)
+              if (!match) continue
+              try {
+                const state = JSON.parse(match[1])
+                if (/^[0-9a-f]{40}$/.test(String(state.sha ?? ''))) {
+                  previousSha = state.sha
+                }
+              } catch {
+                // 非法旧评论忽略，下一次会完整部署。
+              }
             }
 
-      - name: Stop before AWS deployment
+            core.setOutput('head_sha', pull.head.sha)
+            core.setOutput('base_sha', pull.base.sha)
+            core.setOutput('branch_name', pull.head.ref)
+            core.setOutput('deployment_key', pull.head.ref)
+            core.setOutput('db_schema', `${pull.head.ref.replaceAll('-', '_')}_pr_${pullNumber}`)
+            core.setOutput('project_name', `hono-sam-pr-${pullNumber}`)
+            core.setOutput('previous_sha', previousSha)
+
+      - name: Checkout exact PR commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+          fetch-depth: 0
+
+      - name: Detect changes since last successful deployment
+        id: changes
+        shell: bash
         env:
-          PR_NUMBER: ${{ inputs.pr_number }}
-          BRANCH_NAME: ${{ steps.pr.outputs.branch_name }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          OIDC_SUB: ${{ steps.oidc.outputs.sub }}
-          ACTOR_ID: ${{ steps.oidc.outputs.actor_id }}
-          REPOSITORY_ID: ${{ steps.oidc.outputs.repository_id }}
-          OWNER_ID: ${{ steps.oidc.outputs.repository_owner_id }}
-          JOB_WORKFLOW_REF: ${{ steps.oidc.outputs.job_workflow_ref }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          PREVIOUS_SHA: ${{ steps.pr.outputs.previous_sha }}
+          FORCE_FULL: ${{ inputs.force_full }}
+        run: |
+          set -euo pipefail
+
+          frontend=false
+          hono=false
+          go=false
+          database=false
+          infra=false
+          shared=false
+          full_deploy=false
+
+          # 共享 Stack 无法被单个 PR Stack 隔离部署，始终用 PR base..head 检查是否触碰这些文件。
+          shared_files="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          while IFS= read -r file; do
+            case "$file" in
+              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/app.ts) shared=true ;;
+            esac
+          done <<< "$shared_files"
+
+          if [[ "$FORCE_FULL" == "true" || -z "$PREVIOUS_SHA" ]]; then
+            full_deploy=true
+          elif ! git cat-file -e "${PREVIOUS_SHA}^{commit}" 2>/dev/null; then
+            full_deploy=true
+          elif ! git merge-base --is-ancestor "$PREVIOUS_SHA" "$HEAD_SHA"; then
+            # Force push 后旧 SHA 不再是祖先，为避免漏部署改为完整部署。
+            full_deploy=true
+          fi
+
+          if [[ "$full_deploy" == "true" ]]; then
+            frontend=true
+            hono=true
+            go=true
+            database=true
+            infra=true
+          else
+            changed_files="$(git diff --name-only "$PREVIOUS_SHA" "$HEAD_SHA")"
+            while IFS= read -r file; do
+              case "$file" in
+                frontend/*) frontend=true ;;
+              esac
+              case "$file" in
+                src/*|package.json|package-lock.json|tsconfig.json|template.yaml) hono=true ;;
+              esac
+              case "$file" in
+                go-service/*) go=true ;;
+              esac
+              case "$file" in
+                go-service/internal/database/migrations/*) database=true ;;
+              esac
+              case "$file" in
+                infra/*|.github/workflows/*|.github/scripts/*) infra=true ;;
+              esac
+            done <<< "$changed_files"
+          fi
+
+          backend=false
+          if [[ "$hono" == "true" || "$go" == "true" || "$database" == "true" || "$infra" == "true" ]]; then
+            backend=true
+          fi
+          deploy_required=false
+          if [[ "$frontend" == "true" || "$backend" == "true" ]]; then
+            deploy_required=true
+          fi
+
+          for name in frontend hono go database infra shared backend deploy_required; do
+            echo "$name=${!name}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Reject shared infrastructure changes
+        if: steps.changes.outputs.shared == 'true'
+        run: |
+          echo "共享 Router/CodeBuild 基础设施不能由单个 PR Stack 自动部署。请先审核，合并后再手动更新 shared/migrations Stack。" >&2
+          exit 1
+
+      - name: Write deployment plan
+        env:
+          PREVIOUS_SHA: ${{ steps.pr.outputs.previous_sha }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          FRONTEND: ${{ steps.changes.outputs.frontend }}
+          HONO: ${{ steps.changes.outputs.hono }}
+          GO_SERVICE: ${{ steps.changes.outputs.go }}
+          DATABASE: ${{ steps.changes.outputs.database }}
+          INFRA: ${{ steps.changes.outputs.infra }}
+          SHARED: ${{ steps.changes.outputs.shared }}
         run: |
           {
-            echo "## 手动 PR 预览授权检查通过"
+            echo "## 自动 PR 预览部署计划"
             echo
-            echo "- PR：#$PR_NUMBER"
-            echo "- 分支：\`$BRANCH_NAME\`"
-            echo "- Commit：\`$HEAD_SHA\`"
-            echo "- OIDC sub：\`$OIDC_SUB\`"
-            echo "- actor_id：\`$ACTOR_ID\`"
-            echo "- repository_id：\`$REPOSITORY_ID\`"
-            echo "- repository_owner_id：\`$OWNER_ID\`"
-            echo "- job_workflow_ref：\`$JOB_WORKFLOW_REF\`"
-            echo
-            echo "> 当前阶段只读取 claims，没有登录 AWS，也没有部署资源。"
+            echo "- 上次成功 SHA：\`${PREVIOUS_SHA:-首次部署}\`"
+            echo "- 当前 SHA：\`$HEAD_SHA\`"
+            echo "- 前端：\`$FRONTEND\`"
+            echo "- Hono：\`$HONO\`"
+            echo "- Go：\`$GO_SERVICE\`"
+            echo "- 数据库迁移：\`$DATABASE\`"
+            echo "- 基础设施：\`$INFRA\`"
+            echo "- 共享基础设施：\`$SHARED\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  backend:
+    name: Deploy AWS preview backend
+    needs: prepare
+    if: needs.prepare.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    environment: preview
+    env:
+      AWS_REGION: ${{ vars.PREVIEW_AWS_REGION }}
+      PREVIEW_AWS_ROLE_ARN: ${{ secrets.PREVIEW_AWS_ROLE_ARN }}
+      VPC_ID: ${{ vars.PREVIEW_VPC_ID }}
+      AVAILABILITY_ZONES: ${{ vars.PREVIEW_AVAILABILITY_ZONES }}
+      PRIVATE_SUBNET_IDS: ${{ vars.PREVIEW_PRIVATE_SUBNET_IDS }}
+      PRIVATE_SUBNET_ROUTE_TABLE_IDS: ${{ vars.PREVIEW_PRIVATE_SUBNET_ROUTE_TABLE_IDS }}
+      LAMBDA_SECURITY_GROUP_ID: ${{ vars.PREVIEW_LAMBDA_SECURITY_GROUP_ID }}
+      GO_SECURITY_GROUP_ID: ${{ vars.PREVIEW_GO_SECURITY_GROUP_ID }}
+      ECS_CLUSTER_NAME: ${{ vars.PREVIEW_ECS_CLUSTER_NAME }}
+      ECR_REPOSITORY_NAME: ${{ vars.PREVIEW_ECR_REPOSITORY_NAME }}
+      CODEBUILD_PROJECT_NAME: ${{ vars.PREVIEW_CODEBUILD_PROJECT_NAME }}
+      DATABASE_SECRET_ARN: ${{ secrets.PREVIEW_DATABASE_SECRET_ARN }}
+      DATABASE_HOST: ${{ vars.PREVIEW_DATABASE_HOST }}
+      DATABASE_NAME: ${{ vars.PREVIEW_DATABASE_NAME }}
+      CLOUDMAP_NAMESPACE_ID: ${{ vars.PREVIEW_CLOUDMAP_NAMESPACE_ID }}
+      CLOUDMAP_NAMESPACE_NAME: ${{ vars.PREVIEW_CLOUDMAP_NAMESPACE_NAME }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+      BRANCH_NAME: ${{ needs.prepare.outputs.branch_name }}
+      DB_SCHEMA: ${{ needs.prepare.outputs.db_schema }}
+      GO_CHANGED: ${{ needs.prepare.outputs.go }}
+    steps:
+      - name: Validate AWS deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            AWS_REGION PREVIEW_AWS_ROLE_ARN VPC_ID AVAILABILITY_ZONES
+            PRIVATE_SUBNET_IDS PRIVATE_SUBNET_ROUTE_TABLE_IDS
+            LAMBDA_SECURITY_GROUP_ID GO_SECURITY_GROUP_ID ECS_CLUSTER_NAME
+            ECR_REPOSITORY_NAME CODEBUILD_PROJECT_NAME
+            DATABASE_SECRET_ARN DATABASE_HOST DATABASE_NAME
+            CLOUDMAP_NAMESPACE_ID CLOUDMAP_NAMESPACE_NAME
+          )
+          for name in "${required[@]}"; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "GitHub preview Environment 缺少配置：$name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Checkout exact PR commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head_sha }}
+
+      # 云权限工作流固定在 main，辅助脚本也从 main 单独检出，不能执行 PR 自己修改的部署脚本。
+      - name: Checkout trusted deployment helpers
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: .trusted-preview
+          sparse-checkout: .github/scripts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install Hono and CDK dependencies
+        run: |
+          npm ci
+          npm ci --prefix infra
+
+      - name: Configure short-lived AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.PREVIEW_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Select or publish Go image
+        shell: bash
+        run: |
+          set -euo pipefail
+          stack_name="hono-sam-pr-$PR_NUMBER"
+
+          if [[ "$GO_CHANGED" == "true" ]]; then
+            repository_uri="$(aws ecr describe-repositories \
+              --repository-names "$ECR_REPOSITORY_NAME" \
+              --query 'repositories[0].repositoryUri' \
+              --output text)"
+            image_tag="pr-${PR_NUMBER}-${HEAD_SHA:0:12}"
+
+            aws ecr get-login-password --region "$AWS_REGION" |
+              docker login --username AWS --password-stdin "${repository_uri%%/*}"
+            docker build --platform linux/amd64 \
+              --tag "$repository_uri:$image_tag" \
+              ./go-service
+            docker push "$repository_uri:$image_tag"
+          else
+            image_tag="$(aws cloudformation describe-stacks \
+              --stack-name "$stack_name" \
+              --query "Stacks[0].Outputs[?OutputKey=='GoImageTag'].OutputValue | [0]" \
+              --output text)"
+            if [[ -z "$image_tag" || "$image_tag" == "None" ]]; then
+              echo "找不到现有 GoImageTag，请执行完整部署" >&2
+              exit 1
+            fi
+          fi
+
+          echo "GO_IMAGE_TAG=$image_tag" >> "$GITHUB_ENV"
+
+      - name: Run database migrations with CodeBuild
+        if: needs.prepare.outputs.database == 'true'
+        shell: bash
+        env:
+          PREVIEW_OPERATION: migrate
+          SOURCE_SHA: ${{ needs.prepare.outputs.head_sha }}
+        run: bash .trusted-preview/.github/scripts/run-preview-codebuild.sh
+
+      - name: Deploy PR CDK Stack
+        working-directory: infra
+        env:
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          npx cdk deploy "HonoSamPreviewPr${PR_NUMBER}" \
+            --require-approval never \
+            --context mode=pr \
+            --context branchName="$BRANCH_NAME" \
+            --context pullRequestNumber="$PR_NUMBER" \
+            --context vpcId="$VPC_ID" \
+            --context availabilityZones="$AVAILABILITY_ZONES" \
+            --context privateSubnetIds="$PRIVATE_SUBNET_IDS" \
+            --context privateSubnetRouteTableIds="$PRIVATE_SUBNET_ROUTE_TABLE_IDS" \
+            --context lambdaSecurityGroupId="$LAMBDA_SECURITY_GROUP_ID" \
+            --context goSecurityGroupId="$GO_SECURITY_GROUP_ID" \
+            --context ecsClusterName="$ECS_CLUSTER_NAME" \
+            --context ecrRepositoryName="$ECR_REPOSITORY_NAME" \
+            --context goImageTag="$GO_IMAGE_TAG" \
+            --context databaseSecretArn="$DATABASE_SECRET_ARN" \
+            --context databaseHost="$DATABASE_HOST" \
+            --context databaseName="$DATABASE_NAME" \
+            --context cloudMapNamespaceId="$CLOUDMAP_NAMESPACE_ID" \
+            --context cloudMapNamespaceName="$CLOUDMAP_NAMESPACE_NAME"
+
+  frontend:
+    name: Deploy Cloudflare preview frontend
+    needs: prepare
+    if: needs.prepare.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    environment: preview
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.PREVIEW_CLOUDFLARE_ACCOUNT_ID }}
+      SHARED_API_BASE_URL: ${{ vars.PREVIEW_SHARED_API_BASE_URL }}
+      PROJECT_NAME: ${{ needs.prepare.outputs.project_name }}
+      BRANCH_NAME: ${{ needs.prepare.outputs.branch_name }}
+      DEPLOYMENT_KEY: ${{ needs.prepare.outputs.deployment_key }}
+      HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+    steps:
+      - name: Validate Cloudflare deployment configuration
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PREVIEW_CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID SHARED_API_BASE_URL; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "GitHub preview Environment 缺少配置：$name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Checkout exact PR commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head_sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        run: |
+          npm ci --prefix frontend
+          npm run build --prefix frontend
+
+      - name: Create or update the PR Pages project
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PREVIEW_CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          projects="$(npx --yes wrangler@4 pages project list --json)"
+          if ! jq -e --arg project "$PROJECT_NAME" \
+            '.[] | select(.name == $project)' <<< "$projects" >/dev/null; then
+            npx --yes wrangler@4 pages project create "$PROJECT_NAME" \
+              --production-branch "$BRANCH_NAME"
+          fi
+
+          jq -n \
+            --arg api "$SHARED_API_BASE_URL" \
+            --arg deployment "$DEPLOYMENT_KEY" \
+            '{SHARED_API_BASE_URL:$api, PREVIEW_DEPLOYMENT_KEY:$deployment}' \
+            > "$RUNNER_TEMP/pages-secrets.json"
+          npx --yes wrangler@4 pages secret bulk "$RUNNER_TEMP/pages-secrets.json" \
+            --project-name "$PROJECT_NAME"
+
+          (
+            cd frontend
+            npx --yes wrangler@4 pages deploy dist \
+              --project-name "$PROJECT_NAME" \
+              --branch "$BRANCH_NAME" \
+              --commit-hash "$HEAD_SHA" \
+              --commit-dirty=false
+          )
+
+  finalize:
+    name: Verify and comment preview URL
+    needs: [prepare, backend, frontend]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.deploy_required == 'true' &&
+      (needs.backend.result == 'success' || needs.backend.result == 'skipped') &&
+      (needs.frontend.result == 'success' || needs.frontend.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      PREVIEW_URL: https://${{ needs.prepare.outputs.project_name }}.pages.dev
+      HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+      BRANCH_NAME: ${{ needs.prepare.outputs.branch_name }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+    steps:
+      - name: Verify preview page and API
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error \
+            --retry 12 --retry-delay 10 --retry-all-errors \
+            "$PREVIEW_URL/" >/dev/null
+          curl --fail --silent --show-error \
+            --retry 12 --retry-delay 10 --retry-all-errors \
+            "$PREVIEW_URL/api/health" >/dev/null
+          curl --fail --silent --show-error \
+            --retry 12 --retry-delay 10 --retry-all-errors \
+            "$PREVIEW_URL/api/profiles" >/dev/null
+
+      - name: Create or update PR preview comment
+        uses: actions/github-script@v8
+        env:
+          PREVIEW_URL: ${{ env.PREVIEW_URL }}
+          HEAD_SHA: ${{ env.HEAD_SHA }}
+          BRANCH_NAME: ${{ env.BRANCH_NAME }}
+          PR_NUMBER: ${{ env.PR_NUMBER }}
+        with:
+          script: |
+            const pullNumber = Number.parseInt(process.env.PR_NUMBER ?? '', 10)
+            const marker = '<!-- hono-sam-preview -->'
+            const state = `<!-- hono-sam-preview-state:${JSON.stringify({
+              sha: process.env.HEAD_SHA,
+            })} -->`
+            const body = [
+              marker,
+              '## PR 预览环境',
+              '',
+              `- 地址：${process.env.PREVIEW_URL}`,
+              `- 分支：\`${process.env.BRANCH_NAME}\``,
+              `- 已部署 Commit：\`${process.env.HEAD_SHA}\``,
+              '',
+              '> 后续提交会自动增量更新；PR 合并或关闭后自动清理。',
+              state,
+            ].join('\n')
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pullNumber,
+              per_page: 100,
+            })
+            const existing = comments.find((comment) =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker))
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              })
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pullNumber,
+                body,
+              })
+            }
+
+      - name: Write success summary
+        run: |
+          {
+            echo "## PR 预览部署成功"
+            echo
+            echo "- URL：$PREVIEW_URL"
+            echo "- Commit：\`$HEAD_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  no-changes:
+    name: No deployable changes
+    needs: prepare
+    if: needs.prepare.outputs.deploy_required != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "本次提交没有前端、Hono、Go、数据库或基础设施变化。"

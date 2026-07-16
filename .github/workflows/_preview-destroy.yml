@@ -1,0 +1,234 @@
+name: Trusted PR Preview Cleanup
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: 要清理的 PR 编号
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: trusted-pr-preview-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate closed trusted PR
+    runs-on: ubuntu-latest
+    outputs:
+      branch_name: ${{ steps.pr.outputs.branch_name }}
+      db_schema: ${{ steps.pr.outputs.db_schema }}
+      project_name: ${{ steps.pr.outputs.project_name }}
+      cleanup_sha: ${{ steps.pr.outputs.cleanup_sha }}
+    steps:
+      - name: Validate cleanup target
+        id: pr
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+        with:
+          script: |
+            const authorizedActor = 'zdd-jgt'
+            const pullNumber = Number.parseInt(process.env.PR_NUMBER_INPUT ?? '', 10)
+            if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) {
+              core.setFailed('pr_number 必须是正整数')
+              return
+            }
+
+            const { data: pull } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pullNumber,
+            })
+            const currentRepository = `${context.repo.owner}/${context.repo.repo}`
+            const branchPattern = /^(feature|fix|chore|refactor|docs|test)-[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+            if (context.actor !== authorizedActor || pull.user?.login !== authorizedActor) {
+              core.setFailed(`只有 ${authorizedActor} 可以清理自动预览环境`)
+              return
+            }
+            if (pull.state !== 'closed') {
+              core.setFailed(`PR #${pullNumber} 尚未关闭`)
+              return
+            }
+            if (pull.base.ref !== 'main') {
+              core.setFailed(`PR #${pullNumber} 的目标分支不是 main，不执行自动清理`)
+              return
+            }
+            if (pull.head.repo?.full_name !== currentRepository) {
+              core.setFailed('Fork PR 没有自动预览资源，不执行清理')
+              return
+            }
+            if (!branchPattern.test(pull.head.ref) || pull.head.ref.length > 40) {
+              core.setFailed('PR 分支名不符合预览环境命名规则')
+              return
+            }
+
+            core.setOutput('branch_name', pull.head.ref)
+            core.setOutput('db_schema', `${pull.head.ref.replaceAll('-', '_')}_pr_${pullNumber}`)
+            core.setOutput('project_name', `hono-sam-pr-${pullNumber}`)
+            // 删除 Schema 使用 main 上的可信实现，不运行已关闭 PR 自己的清理代码。
+            const { data: repository } = await github.rest.repos.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            })
+            const { data: defaultBranch } = await github.rest.repos.getBranch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              branch: repository.default_branch,
+            })
+            core.setOutput('cleanup_sha', defaultBranch.commit.sha)
+
+  aws:
+    name: Drop PR schema and destroy AWS Stack
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: preview
+    env:
+      AWS_REGION: ${{ vars.PREVIEW_AWS_REGION }}
+      PREVIEW_AWS_ROLE_ARN: ${{ secrets.PREVIEW_AWS_ROLE_ARN }}
+      CODEBUILD_PROJECT_NAME: ${{ vars.PREVIEW_CODEBUILD_PROJECT_NAME }}
+      ECR_REPOSITORY_NAME: ${{ vars.PREVIEW_ECR_REPOSITORY_NAME }}
+      STACK_NAME: hono-sam-pr-${{ inputs.pr_number }}
+      DB_SCHEMA: ${{ needs.prepare.outputs.db_schema }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.cleanup_sha }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+    steps:
+      - name: Validate AWS cleanup configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            AWS_REGION PREVIEW_AWS_ROLE_ARN CODEBUILD_PROJECT_NAME
+            ECR_REPOSITORY_NAME SOURCE_SHA
+          )
+          for name in "${required[@]}"; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "GitHub preview Environment 缺少配置：$name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Checkout trusted cleanup helper
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.cleanup_sha }}
+          sparse-checkout: .github/scripts
+
+      - name: Configure short-lived AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.PREVIEW_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Drop isolated database schema with CodeBuild
+        shell: bash
+        env:
+          PREVIEW_OPERATION: drop-schema
+        run: bash .github/scripts/run-preview-codebuild.sh
+
+      - name: Detect PR Stack
+        id: stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" >/dev/null 2>&1; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "AWS Stack 不存在，跳过 Stack 清理。"
+            exit 0
+          fi
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+
+      - name: Delete CloudFormation Stack
+        if: steps.stack.outputs.exists == 'true'
+        run: |
+          aws cloudformation delete-stack --stack-name "$STACK_NAME"
+          aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+
+      - name: Delete this PR's ECR images
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_ids="$(aws ecr list-images \
+            --repository-name "$ECR_REPOSITORY_NAME" \
+            --filter tagStatus=TAGGED \
+            --query "imageIds[?starts_with(imageTag, 'pr-${PR_NUMBER}-')]" \
+            --output json)"
+          if [[ "$(jq 'length' <<< "$image_ids")" != "0" ]]; then
+            aws ecr batch-delete-image \
+              --repository-name "$ECR_REPOSITORY_NAME" \
+              --image-ids "$image_ids"
+          fi
+
+  cloudflare:
+    name: Delete Cloudflare Pages project
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: preview
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.PREVIEW_CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.PREVIEW_CLOUDFLARE_ACCOUNT_ID }}
+      PROJECT_NAME: ${{ needs.prepare.outputs.project_name }}
+    steps:
+      - name: Validate Cloudflare cleanup configuration
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+
+      - name: Delete Pages project when it exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          projects="$(npx --yes wrangler@4 pages project list --json)"
+          if jq -e --arg project "$PROJECT_NAME" \
+            '.[] | select(.name == $project)' <<< "$projects" >/dev/null; then
+            npx --yes wrangler@4 pages project delete "$PROJECT_NAME" --yes
+          else
+            echo "Cloudflare Pages 项目不存在，跳过。"
+          fi
+
+  finalize:
+    name: Mark preview as removed
+    needs: [prepare, aws, cloudflare]
+    if: needs.aws.result == 'success' && needs.cloudflare.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Update preview comment
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+        with:
+          script: |
+            const pullNumber = Number.parseInt(process.env.PR_NUMBER ?? '', 10)
+            const marker = '<!-- hono-sam-preview -->'
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pullNumber,
+              per_page: 100,
+            })
+            // 只更新 GitHub Actions 自己创建的预览评论，不触碰用户伪造的 marker。
+            const existing = comments.find((comment) =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker))
+            if (!existing) return
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: existing.id,
+              body: [
+                marker,
+                '## PR 预览环境已清理',
+                '',
+                'AWS PR Stack、独立数据库 Schema 和 Cloudflare Pages 项目已删除。',
+              ].join('\n'),
+            })

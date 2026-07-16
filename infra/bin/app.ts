@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib'
 
+import { PreviewMigrationStack } from '../lib/preview-migration-stack.js'
 import { PreviewRouterStack } from '../lib/preview-router-stack.js'
 import { PrEnvironmentStack } from '../lib/pr-environment-stack.js'
 
@@ -34,12 +35,33 @@ if (mode === 'shared') {
       ManagedBy: 'cdk',
     },
   })
+} else if (mode === 'migrations') {
+  new PreviewMigrationStack(app, 'HonoSamPreviewMigrations', {
+    env,
+    stackName: 'hono-sam-preview-migrations',
+    description: 'Shared VPC CodeBuild runner for PR preview database migrations',
+    vpcId: requiredContext('vpcId'),
+    availabilityZones: listContext('availabilityZones'),
+    privateSubnetIds: listContext('privateSubnetIds'),
+    privateSubnetRouteTableIds: listContext('privateSubnetRouteTableIds'),
+    databaseSecurityGroupId: requiredContext('databaseSecurityGroupId'),
+    databaseSecretArn: requiredContext('databaseSecretArn'),
+    databaseHost: requiredContext('databaseHost'),
+    databaseName: requiredContext('databaseName'),
+    repositoryUrl: 'https://github.com/zdd-jgt/hono-sam-aws-learning.git',
+    tags: {
+      Project: 'hono-sam-learning',
+      Environment: 'preview-shared',
+      ManagedBy: 'cdk',
+    },
+  })
 } else if (mode === 'pr') {
   const branchName = requiredContext('branchName')
   const pullRequestNumber = Number(requiredContext('pullRequestNumber'))
 
   new PrEnvironmentStack(app, `HonoSamPreviewPr${pullRequestNumber}`, {
     env,
+    stackName: `hono-sam-pr-${pullRequestNumber}`,
     description: `Ephemeral preview backend for ${branchName} PR #${pullRequestNumber}`,
     branchName,
     pullRequestNumber,
@@ -59,5 +81,5 @@ if (mode === 'shared') {
     cloudMapNamespaceName: requiredContext('cloudMapNamespaceName'),
   })
 } else {
-  throw new Error('CDK context mode must be shared or pr')
+  throw new Error('CDK context mode must be shared, migrations or pr')
 }

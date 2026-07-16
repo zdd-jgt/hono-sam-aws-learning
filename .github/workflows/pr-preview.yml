@@ -4,14 +4,11 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
 
-# 这个工作流先只做规则校验、变更检测和构建测试。
-# AWS/Cloudflare 部署会在 OIDC、IAM 和 CDK 审核完成后接入，避免误建付费资源。
+# Fork 和其他账号的 PR 只执行 CI；zdd-jgt 的同仓 PR 在 CI 通过后调用 main 上的可信部署工作流。
 permissions:
   contents: read
-
-concurrency:
-  group: pr-preview-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  pull-requests: write
+  id-token: write
 
 jobs:
   guard:
@@ -48,7 +45,7 @@ jobs:
 
           # Header 使用连字符；PostgreSQL Schema 使用下划线；内部资源再附加 PR 编号。
           echo "deployment_key=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
-          echo "db_schema=${BRANCH_NAME//-/_}" >> "$GITHUB_OUTPUT"
+          echo "db_schema=${BRANCH_NAME//-/_}_pr_$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "resource_suffix=$BRANCH_NAME-pr-$PR_NUMBER" >> "$GITHUB_OUTPUT"
 
   changes:
@@ -60,6 +57,7 @@ jobs:
       go: ${{ steps.detect.outputs.go }}
       database: ${{ steps.detect.outputs.database }}
       infra: ${{ steps.detect.outputs.infra }}
+      shared: ${{ steps.detect.outputs.shared }}
     steps:
       - name: Checkout complete history
         uses: actions/checkout@v4
@@ -82,6 +80,7 @@ jobs:
           go=false
           database=false
           infra=false
+          shared=false
 
           while IFS= read -r file; do
             case "$file" in
@@ -97,7 +96,11 @@ jobs:
               go-service/internal/database/migrations/*) database=true ;;
             esac
             case "$file" in
-              infra/*|.github/workflows/pr-preview.yml) infra=true ;;
+              infra/*|.github/workflows/*|.github/scripts/*) infra=true ;;
+            esac
+            # 共享 Router 和 migration runner 不属于单个 PR Stack，不能伪装成已随 PR 部署。
+            case "$file" in
+              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/app.ts) shared=true ;;
             esac
           done <<< "$changed_files"
 
@@ -110,9 +113,30 @@ jobs:
             infra=true
           fi
 
-          for name in frontend hono go database infra; do
+          for name in frontend hono go database infra shared; do
             echo "$name=${!name}" >> "$GITHUB_OUTPUT"
           done
+
+  shared-change-guard:
+    name: Report shared preview infrastructure
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report shared infrastructure deployment boundary
+        env:
+          SHARED_CHANGED: ${{ needs.changes.outputs.shared }}
+        run: |
+          if [[ "$SHARED_CHANGED" == "true" ]]; then
+            echo "::warning::共享 Router/CodeBuild 基础设施不能由单个 PR 环境隔离部署，本次将跳过自动部署。"
+            {
+              echo "## 共享基础设施需要手动部署"
+              echo
+              echo "本 PR 修改了共享 Router 或 CodeBuild migration Stack。CI 会继续验证，但不会把它冒充为单 PR 环境进行部署。"
+              echo "请审核、合并后再由管理员手动更新 \`shared\` / \`migrations\` Stack。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "本 PR 未修改共享 Router/CodeBuild 基础设施。"
 
   frontend-ci:
     name: Build frontend
@@ -157,9 +181,57 @@ jobs:
           cache-dependency-path: go-service/go.sum
       - run: go -C ./go-service test ./...
 
+  infra-ci:
+    name: Validate CDK
+    needs: [guard, changes]
+    if: needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci --prefix infra
+      - run: npm --prefix infra run build
+      - run: npm --prefix infra run synth -- --quiet -c mode=shared
+      - name: Synthesize shared CodeBuild migration stack
+        run: |
+          npm --prefix infra run synth -- --quiet \
+            -c mode=migrations \
+            -c vpcId=vpc-00000000000000000 \
+            -c availabilityZones=ap-northeast-1a,ap-northeast-1c \
+            -c privateSubnetIds=subnet-00000000000000001,subnet-00000000000000002 \
+            -c privateSubnetRouteTableIds=rtb-00000000000000001,rtb-00000000000000002 \
+            -c databaseSecurityGroupId=sg-00000000000000001 \
+            -c databaseSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:test-AbCd12 \
+            -c databaseHost=example.cluster.local \
+            -c databaseName=hono_sam_learning
+      - name: Synthesize the actual per-PR stack shape
+        run: |
+          npm --prefix infra run synth -- --quiet \
+            -c mode=pr \
+            -c branchName=feature-ci-preview \
+            -c pullRequestNumber=123 \
+            -c vpcId=vpc-00000000000000000 \
+            -c availabilityZones=ap-northeast-1a,ap-northeast-1c \
+            -c privateSubnetIds=subnet-00000000000000001,subnet-00000000000000002 \
+            -c privateSubnetRouteTableIds=rtb-00000000000000001,rtb-00000000000000002 \
+            -c lambdaSecurityGroupId=sg-00000000000000001 \
+            -c goSecurityGroupId=sg-00000000000000002 \
+            -c ecsClusterName=hono-sam-cluster \
+            -c ecrRepositoryName=hono-sam-go-service \
+            -c goImageTag=ci-validation \
+            -c databaseSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:test-AbCd12 \
+            -c databaseHost=example.cluster.local \
+            -c databaseName=hono_sam_learning \
+            -c cloudMapNamespaceId=ns-00000000000000000 \
+            -c cloudMapNamespaceName=hono-sam.internal
+
   plan:
     name: Preview deployment plan
-    needs: [guard, changes, frontend-ci, hono-ci, go-ci]
+    needs: [guard, changes, shared-change-guard, frontend-ci, hono-ci, go-ci, infra-ci]
     if: always() && needs.guard.result == 'success' && needs.changes.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -173,9 +245,10 @@ jobs:
           GO_SERVICE: ${{ needs.changes.outputs.go }}
           DATABASE: ${{ needs.changes.outputs.database }}
           INFRA: ${{ needs.changes.outputs.infra }}
+          SHARED: ${{ needs.changes.outputs.shared }}
         run: |
           {
-            echo "## PR Preview 计划（尚未执行云部署）"
+            echo "## PR Preview CI 结果"
             echo
             echo "- Header/部署键：\`$DEPLOYMENT_KEY\`"
             echo "- 数据库 Schema：\`$DB_SCHEMA\`"
@@ -185,4 +258,32 @@ jobs:
             echo "- Go 变化：\`$GO_SERVICE\`"
             echo "- 迁移变化：\`$DATABASE\`"
             echo "- CDK/工作流变化：\`$INFRA\`"
+            echo "- 共享基础设施变化：\`$SHARED\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-preview:
+    name: Auto deploy trusted PR
+    needs: [guard, changes, shared-change-guard, frontend-ci, hono-ci, go-ci, infra-ci]
+    if: >-
+      always() &&
+      needs.guard.result == 'success' &&
+      needs.changes.result == 'success' &&
+      needs.shared-change-guard.result == 'success' &&
+      needs.changes.outputs.shared != 'true' &&
+      (needs.frontend-ci.result == 'success' || needs.frontend-ci.result == 'skipped') &&
+      (needs.hono-ci.result == 'success' || needs.hono-ci.result == 'skipped') &&
+      (needs.go-ci.result == 'success' || needs.go-ci.result == 'skipped') &&
+      (needs.infra-ci.result == 'success' || needs.infra-ci.result == 'skipped') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'zdd-jgt' &&
+      github.actor == 'zdd-jgt'
+    uses: zdd-jgt/hono-sam-aws-learning/.github/workflows/_preview-deploy.yml@main
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      expected_sha: ${{ github.event.pull_request.head.sha }}
+      force_full: >-
+        ${{ github.event.action == 'opened' ||
+            github.event.action == 'reopened' ||
+            github.event.action == 'ready_for_review' }}
+    secrets: inherit
