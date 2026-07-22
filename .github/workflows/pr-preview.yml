@@ -192,7 +192,11 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: infra/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            infra/package-lock.json
+      # CDK NodejsFunction 以项目根目录作为 projectRoot，打包时需要根目录的 esbuild。
+      - run: npm ci
       - run: npm ci --prefix infra
       - run: npm --prefix infra run build
       - run: npm --prefix infra run synth -- --quiet -c mode=shared
