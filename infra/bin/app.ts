@@ -75,6 +75,7 @@ if (mode === 'shared') {
     ecrRepositoryName: requiredContext('ecrRepositoryName'),
     goImageTag: requiredContext('goImageTag'),
     databaseSecretArn: requiredContext('databaseSecretArn'),
+    authSecretArn: requiredContext('authSecretArn'),
     databaseHost: requiredContext('databaseHost'),
     databaseName: requiredContext('databaseName'),
     cloudMapNamespaceId: requiredContext('cloudMapNamespaceId'),

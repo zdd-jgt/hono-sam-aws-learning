@@ -32,6 +32,9 @@
 - **esbuild**：将 TypeScript 打包成 Lambda 可运行的 JavaScript
 - **AWS CLI**：本地访问和管理 AWS 资源的命令行工具
 
+当前还包含登录会话、Profile 保存后的 SNS/SQS 异步介绍生成，以及可选的
+CloudWatch Synthetics 巡检和 Lambda Canary 灰度发布。
+
 ## 当前功能
 
 ### 页面
@@ -169,9 +172,17 @@ GO_SERVICE_BASE_URL=http://localhost:3001
 GO_SERVICE_TIMEOUT_MS=5000
 GO_PORT=3001
 GO_DB_MAX_CONNECTIONS=10
+# 本地学习默认使用 admin/123456；也可以显式覆盖下面三个变量
+# AUTH_USERNAME=admin
+# AUTH_PASSWORD=change-me
+# AUTH_SESSION_SECRET=local-only-secret
 ```
 
 不要把 `.env` 提交到 GitHub。
+
+云端必须配置 `AuthSecretArn`，SecretString 使用 JSON 字段
+`username`、`password`、`sessionSecret`。不要把云端密码、Token 或 Secret
+内容写进参数文件、日志或仓库。
 
 ### 3. 安装依赖
 
@@ -247,6 +258,26 @@ sam deploy --config-file samconfig.local.toml
 
 使用本地环境参数将项目部署到 AWS。`samconfig.toml` 只保存团队可共享的
 通用设置；直接执行 `sam deploy` 不会带入当前账号的具体资源 ID。
+
+`EnableSyntheticsCanary` 和 `EnableCanaryDeployment` 默认都是 `false`。只有
+明确确认费用、权限和流量策略后，才通过本地参数打开。
+
+Synthetics 产物 Bucket 为避免删除非空 Bucket 导致 Stack 删除失败而保留策略。
+删除模板 Stack 后，如不再需要巡检产物，请先确认保留期限，再手动清空并删除
+对应的 `hono-sam-api-health` Artifact Bucket。
+
+本地代码验证：
+
+```bash
+npm run typecheck
+npm test
+npm --prefix frontend run lint
+npm --prefix frontend run build
+npm --prefix infra run build
+npm --prefix infra run synth -- --quiet -c mode=shared
+sam validate --lint
+sam build
+```
 
 ## AWS 架构
 

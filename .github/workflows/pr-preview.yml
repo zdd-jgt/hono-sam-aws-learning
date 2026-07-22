@@ -224,6 +224,7 @@ jobs:
             -c ecrRepositoryName=hono-sam-go-service \
             -c goImageTag=ci-validation \
             -c databaseSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:test-AbCd12 \
+            -c authSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:auth-AbCd12 \
             -c databaseHost=example.cluster.local \
             -c databaseName=hono_sam_learning \
             -c cloudMapNamespaceId=ns-00000000000000000 \

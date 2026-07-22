@@ -18,3 +18,8 @@ export type DeleteProfileResponse = {
   deleted: boolean
   profile: Profile
 }
+
+export type SessionResponse = {
+  authenticated: boolean
+  username: string | null
+}

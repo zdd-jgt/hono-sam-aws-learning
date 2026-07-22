@@ -67,6 +67,7 @@ ecsClusterName
 ecrRepositoryName
 goImageTag
 databaseSecretArn
+authSecretArn                         管理员登录 Secret ARN
 databaseHost
 databaseName
 cloudMapNamespaceId
@@ -90,6 +91,7 @@ npm --prefix infra run synth -- --quiet \
   -c ecrRepositoryName=hono-sam-go-service \
   -c goImageTag=pr-101 \
   -c databaseSecretArn=arn:aws:secretsmanager:REGION:ACCOUNT:secret:NAME \
+  -c authSecretArn=arn:aws:secretsmanager:REGION:ACCOUNT:secret:AUTH_NAME \
   -c databaseHost=example.rds.amazonaws.com \
   -c databaseName=hono_sam_learning \
   -c cloudMapNamespaceId=ns-xxxx \

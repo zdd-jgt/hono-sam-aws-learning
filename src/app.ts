@@ -9,6 +9,16 @@ import {
   updateProfile,
   upsertGitHubProfile,
 } from './services/go-data-client'
+import {
+  clearSessionCookie,
+  createSessionToken,
+  getAuthConfig,
+  getAuthenticatedUsername,
+  requireAuthentication,
+  setSessionCookie,
+  verifyCredentials,
+} from './services/auth'
+import { publishProfileSavedEvent } from './services/profile-events'
 
 // app.ts 只负责“这个应用有哪些接口”。
 // 它不关心自己运行在本地，还是运行在 AWS Lambda。
@@ -17,6 +27,42 @@ const app = new Hono()
 // API Gateway 的 ANY 代理路由会把浏览器的 OPTIONS 预检请求转发给 Hono。
 // 这里只返回成功状态；允许的 Origin、Method 和 Header 仍由 API Gateway 统一控制。
 app.options('*', (c) => c.body(null, 204))
+
+app.post('/auth/login', async (c) => {
+  try {
+    const body = await c.req.json<{ username?: string; password?: string }>()
+    const config = await getAuthConfig()
+    if (!verifyCredentials(body.username ?? '', body.password ?? '', config)) {
+      return c.json({ error: '用户名或密码错误' }, 401)
+    }
+
+    setSessionCookie(c, createSessionToken(config))
+    return c.json({ authenticated: true, username: config.username })
+  } catch (error) {
+    console.error('login failed', error)
+    return c.json({ error: '登录服务不可用' }, 503)
+  }
+})
+
+app.get('/auth/session', async (c) => {
+  try {
+    const username = await getAuthenticatedUsername(c)
+    return c.json({ authenticated: Boolean(username), username })
+  } catch (error) {
+    console.error('session check failed', error)
+    return c.json({ error: '登录服务不可用' }, 503)
+  }
+})
+
+app.post('/auth/logout', (c) => {
+  clearSessionCookie(c)
+  return c.json({ authenticated: false })
+})
+
+// 只保留健康检查和登录接口公开，用户数据接口必须先登录。
+app.use('/github/profile', requireAuthentication)
+app.use('/profiles', requireAuthentication)
+app.use('/profiles/*', requireAuthentication)
 
 // 所有数据库操作都由 Go 服务完成。
 // Hono 只保留公网 API、GitHub 调用和请求编排，不再导入 Drizzle 数据库客户端。
@@ -27,6 +73,19 @@ function goDataErrorResponse(error: unknown) {
 
   console.error('unexpected Go data service error', error)
   return Response.json({ error: 'unexpected server error' }, { status: 500 })
+}
+
+async function queueProfileSavedEvent(profile: Awaited<ReturnType<typeof getProfile>>) {
+  try {
+    return await publishProfileSavedEvent(profile)
+  } catch (error) {
+    // 异步介绍生成失败不影响主流程保存，失败消息由监控和 DLQ 跟进。
+    console.error('failed to publish profile.saved event', {
+      profileId: profile.id,
+      error: error instanceof Error ? error.message : 'unknown error',
+    })
+    return false
+  }
 }
 
 app.get("/health", (c) => {
@@ -390,6 +449,7 @@ app.post("/github/profile", async (c) => {
       avatarUrl: profile.avatar_url,
       htmlUrl: profile.html_url,
     })
+    c.header('X-Profile-Event-Queued', String(await queueProfileSavedEvent(savedProfile)))
     return c.json(savedProfile, 201)
   } catch (error) {
     return goDataErrorResponse(error)
@@ -437,6 +497,7 @@ app.post('/profiles', async (c) => {
       avatarUrl: body.avatarUrl,
       htmlUrl: body.htmlUrl,
     })
+    c.header('X-Profile-Event-Queued', String(await queueProfileSavedEvent(profile)))
     return c.json(profile, 201)
   } catch (error) {
     return goDataErrorResponse(error)
@@ -457,7 +518,9 @@ app.patch('/profiles/:id', async (c) => {
     htmlUrl?: string
   }>()
   try {
-    return c.json(await updateProfile(id, body))
+    const profile = await updateProfile(id, body)
+    c.header('X-Profile-Event-Queued', String(await queueProfileSavedEvent(profile)))
+    return c.json(profile)
   } catch (error) {
     return goDataErrorResponse(error)
   }
