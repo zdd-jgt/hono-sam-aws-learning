@@ -268,10 +268,11 @@ sam deploy --config-file samconfig.local.toml
 使用本地环境参数将项目部署到 AWS。`samconfig.toml` 只保存团队可共享的
 通用设置；直接执行 `sam deploy` 不会带入当前账号的具体资源 ID。
 
-`EnableSyntheticsCanary` 和 `EnableCanaryDeployment` 默认都是 `false`。只有
+`EnableSyntheticsCanary`、`EnableCanaryDeployment`、
+`EnableProfileEventsMessaging` 和 `EnableApiAlarms` 默认都是 `false`。只有
 明确确认费用、权限和流量策略后，才通过本地参数打开。
-受当前 SAM 转换器限制，灰度关闭时仍会创建两个禁用动作的回滚告警，可能产生
-CloudWatch Alarm 费用。
+`EnableCanaryDeployment=true` 时会自动创建回滚告警，不需要再单独打开
+`EnableApiAlarms`。
 
 正式环境 GitHub Actions 工作流当前未绑定 GitHub Environment，需要在仓库级
 `Settings -> Secrets and variables -> Actions` 中配置：
@@ -281,7 +282,8 @@ CloudWatch Alarm 费用。
 - Variable：`GO_SERVICE_BASE_URL`、`FRONTEND_ALLOWED_ORIGIN`
 - 可选 Variable：`GO_CANARY_SERVICE_BASE_URL`（Canary ECS 创建后才配置）
 
-Synthetics 和灰度开关在手动运行 `Deploy Hono SAM API` 时选择，默认关闭。
+Synthetics、消息链路、API 告警和灰度开关都在手动运行
+`Deploy Hono SAM API` 时选择，默认关闭。
 其中 `enable_canary_deployment` 控制 Hono Lambda 版本灰度，
 `go_canary_percent` 控制 Hono 对 Go stable/canary 的应用层分流，两者不是
 同一个开关。Go 灰度首次部署必须保持 `0`，详见

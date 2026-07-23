@@ -25,3 +25,19 @@ test('本地环境不上报 CloudWatch 指标', async () => {
     }
   }
 })
+
+test('Lambda 未启用 API 告警时不上报 CloudWatch 指标', async () => {
+  const originalFunctionName = process.env.AWS_LAMBDA_FUNCTION_NAME
+  const originalEnableMetrics = process.env.ENABLE_API_METRICS
+  process.env.AWS_LAMBDA_FUNCTION_NAME = 'hono-test'
+  process.env.ENABLE_API_METRICS = 'false'
+
+  try {
+    assert.equal(await recordHttp5xxMetric(500), false)
+  } finally {
+    if (originalFunctionName) process.env.AWS_LAMBDA_FUNCTION_NAME = originalFunctionName
+    else delete process.env.AWS_LAMBDA_FUNCTION_NAME
+    if (originalEnableMetrics) process.env.ENABLE_API_METRICS = originalEnableMetrics
+    else delete process.env.ENABLE_API_METRICS
+  }
+})

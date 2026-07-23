@@ -72,9 +72,25 @@ Parameters:
     AllowedValues: ['true', 'false']
     Description: 是否启用 Lambda 10% 流量、5 分钟的灰度发布
 
+  EnableProfileEventsMessaging:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 是否创建 SNS、SQS、死信队列和异步个人介绍 Worker
+
+  EnableApiAlarms:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 是否创建 Hono Lambda 和 HTTP 5xx 告警；启用 Lambda 灰度时会自动创建
+
 Conditions:
   CreateSyntheticsCanary: !Equals [!Ref EnableSyntheticsCanary, 'true']
   UseCanaryDeployment: !Equals [!Ref EnableCanaryDeployment, 'true']
+  CreateProfileEventsMessaging: !Equals [!Ref EnableProfileEventsMessaging, 'true']
+  CreateApiAlarms: !Or
+    - !Equals [!Ref EnableApiAlarms, 'true']
+    - !Equals [!Ref EnableCanaryDeployment, 'true']
 
 Resources:
   PublicHttpApi:
@@ -111,8 +127,8 @@ Resources:
         Enabled: !If [UseCanaryDeployment, true, false]
         Type: Canary10Percent5Minutes
         Alarms:
-          - !Ref HonoCanaryErrorAlarm
-          - !Ref HonoApi5xxAlarm
+          - !If [UseCanaryDeployment, !Ref HonoCanaryErrorAlarm, !Ref AWS::NoValue]
+          - !If [UseCanaryDeployment, !Ref HonoApi5xxAlarm, !Ref AWS::NoValue]
 
       # 当前 AWS 账户的 Lambda 区域并发额度较低，不设置函数预留并发。
       # 否则会使账户剩余的非预留并发低于 AWS 要求的最小值，导致部署失败。
@@ -126,7 +142,8 @@ Resources:
           GO_CANARY_PERCENT: !Ref GoCanaryPercent
           GO_SERVICE_TIMEOUT_MS: !Ref GoServiceTimeoutMs
           AUTH_SECRET_ARN: !Ref AuthSecretArn
-          PROFILE_EVENTS_TOPIC_ARN: !Ref ProfileEventsTopic
+          PROFILE_EVENTS_TOPIC_ARN: !If [CreateProfileEventsMessaging, !Ref ProfileEventsTopic, '']
+          ENABLE_API_METRICS: !If [CreateApiAlarms, 'true', 'false']
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
 
       VpcConfig:
@@ -136,21 +153,27 @@ Resources:
         SubnetIds: !Ref PrivateSubnetIds
 
       Policies:
-        # 保留日志、VPC 网卡、登录 Secret、SNS 和业务指标所需权限。
+        # 保留日志、VPC 网卡和登录 Secret 权限；SNS 和指标权限由独立开关控制。
         # 这里故意没有数据库 Secret 或 RDS 权限，数据库仍只允许 Go 访问。
         - AWSLambdaBasicExecutionRole
         - AWSLambdaVPCAccessExecutionRole
         - AWSSecretsManagerGetSecretValuePolicy:
             SecretArn: !Ref AuthSecretArn
-        - SNSPublishMessagePolicy:
-            TopicName: !GetAtt ProfileEventsTopic.TopicName
-        - Statement:
-            - Effect: Allow
-              Action: cloudwatch:PutMetricData
-              Resource: '*'
-              Condition:
-                StringEquals:
-                  cloudwatch:namespace: HonoSam
+        - !If
+          - CreateProfileEventsMessaging
+          - SNSPublishMessagePolicy:
+              TopicName: !GetAtt ProfileEventsTopic.TopicName
+          - !Ref AWS::NoValue
+        - !If
+          - CreateApiAlarms
+          - Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: HonoSam
+          - !Ref AWS::NoValue
 
       Events:
         ApiRoot:
@@ -180,17 +203,20 @@ Resources:
   # Profile 保存后先发布到 SNS，以后可以新增多个订阅者，不用改 Hono 主流程。
   ProfileEventsTopic:
     Type: AWS::SNS::Topic
+    Condition: CreateProfileEventsMessaging
     Properties:
       DisplayName: hono-sam-profile-events
 
   IntroductionDeadLetterQueue:
     Type: AWS::SQS::Queue
+    Condition: CreateProfileEventsMessaging
     Properties:
       MessageRetentionPeriod: 1209600
       SqsManagedSseEnabled: true
 
   IntroductionQueue:
     Type: AWS::SQS::Queue
+    Condition: CreateProfileEventsMessaging
     Properties:
       # AWS 建议至少为 Worker timeout 的 6 倍：30 秒 * 6 = 180 秒。
       VisibilityTimeout: 180
@@ -202,6 +228,7 @@ Resources:
 
   ProfileEventsSubscription:
     Type: AWS::SNS::Subscription
+    Condition: CreateProfileEventsMessaging
     Properties:
       TopicArn: !Ref ProfileEventsTopic
       Protocol: sqs
@@ -210,6 +237,7 @@ Resources:
 
   IntroductionQueuePolicy:
     Type: AWS::SQS::QueuePolicy
+    Condition: CreateProfileEventsMessaging
     Properties:
       Queues:
         - !Ref IntroductionQueue
@@ -227,6 +255,7 @@ Resources:
 
   IntroductionWorkerFunction:
     Type: AWS::Serverless::Function
+    Condition: CreateProfileEventsMessaging
     Properties:
       CodeUri: .
       Handler: src/profile-event-worker.handler
@@ -268,6 +297,7 @@ Resources:
 
   HonoCanaryErrorAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: CreateApiAlarms
     Properties:
       AlarmDescription: 灰度期间 Hono Lambda 出现错误时触发 CodeDeploy 回滚
       ActionsEnabled: !If [UseCanaryDeployment, true, false]
@@ -289,6 +319,7 @@ Resources:
   # 因此灰度期间同时观察应用上报的服务端错误指标。
   HonoApi5xxAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: CreateApiAlarms
     Properties:
       AlarmDescription: 灰度期间 Hono HTTP API 返回 5xx 时触发 CodeDeploy 回滚
       ActionsEnabled: !If [UseCanaryDeployment, true, false]
@@ -428,14 +459,17 @@ Outputs:
     Value: !Ref HonoApiFunction
 
   ProfileEventsTopicArn:
+    Condition: CreateProfileEventsMessaging
     Description: Profile 保存事件 SNS Topic ARN
     Value: !Ref ProfileEventsTopic
 
   IntroductionQueueUrl:
+    Condition: CreateProfileEventsMessaging
     Description: 生成个人介绍的 SQS 队列 URL
     Value: !Ref IntroductionQueue
 
   IntroductionDeadLetterQueueUrl:
+    Condition: CreateProfileEventsMessaging
     Description: 连续失败 5 次后进入的死信队列 URL
     Value: !Ref IntroductionDeadLetterQueue
 

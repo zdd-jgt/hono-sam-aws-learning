@@ -19,6 +19,16 @@ on:
         required: true
         type: boolean
         default: false
+      enable_profile_events_messaging:
+        description: '创建 SNS/SQS/死信队列和异步 Worker（会产生资源与用量费用）'
+        required: true
+        type: boolean
+        default: false
+      enable_api_alarms:
+        description: '创建 Hono Lambda/HTTP 5xx 告警（启用 Lambda 灰度时会自动创建）'
+        required: true
+        type: boolean
+        default: false
       go_canary_percent:
         description: 'Go Canary 流量百分比（0-100）；首次部署保持 0'
         required: true
@@ -114,4 +124,6 @@ jobs:
               AuthSecretArn="$AUTH_SECRET_ARN" \
               EnableSyntheticsCanary='${{ inputs.enable_synthetics_canary }}' \
               SyntheticsScheduleExpression='${{ inputs.synthetics_schedule_expression }}' \
-              EnableCanaryDeployment='${{ inputs.enable_canary_deployment }}'
+              EnableCanaryDeployment='${{ inputs.enable_canary_deployment }}' \
+              EnableProfileEventsMessaging='${{ inputs.enable_profile_events_messaging }}' \
+              EnableApiAlarms='${{ inputs.enable_api_alarms }}'
