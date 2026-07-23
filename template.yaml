@@ -3,7 +3,8 @@ Transform: AWS::Serverless-2016-10-31
 Description: Hono public API that calls the private Go data service through Cloud Map
 
 # 网络、RDS、ECS、Cloud Map 和安全组已经手动创建。
-# 这个 SAM 模板只管理 Hono Lambda 和它的 HTTP API，避免重复创建付费资源。
+# 这个 SAM 模板管理 Hono API、异步消息链路，以及可选的巡检和灰度资源；
+# 网络、数据库、ECS 与 Cloud Map 等共享基础设施不在这里重复创建。
 
 Globals:
   Function:
@@ -24,7 +25,19 @@ Parameters:
   GoServiceBaseUrl:
     Type: String
     Default: http://go.hono-sam.internal:8080
-    Description: Cloud Map 中 Go 数据服务的私有 DNS 地址
+    Description: Cloud Map 中 Go stable 数据服务的私有 DNS 地址
+
+  GoCanaryServiceBaseUrl:
+    Type: String
+    Default: ''
+    Description: Cloud Map 中 Go canary 数据服务地址；未创建 Canary 时留空
+
+  GoCanaryPercent:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 100
+    Description: Hono 转发到 Go canary 的流量百分比，默认 0 表示关闭
 
   GoServiceTimeoutMs:
     Type: Number
@@ -74,6 +87,8 @@ Resources:
           - !Ref FrontendAllowedOrigin
         AllowHeaders:
           - Content-Type
+          # 仅已登录的管理员调试路由会读取这个 Header。
+          - X-Go-Deployment
         AllowMethods:
           - GET
           - POST
@@ -97,6 +112,7 @@ Resources:
         Type: Canary10Percent5Minutes
         Alarms:
           - !Ref HonoCanaryErrorAlarm
+          - !Ref HonoApi5xxAlarm
 
       # 当前 AWS 账户的 Lambda 区域并发额度较低，不设置函数预留并发。
       # 否则会使账户剩余的非预留并发低于 AWS 要求的最小值，导致部署失败。
@@ -105,6 +121,9 @@ Resources:
         Variables:
           # Lambda 不再获取数据库 Secret，所有数据访问都交给 Go。
           GO_SERVICE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_STABLE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_CANARY_BASE_URL: !Ref GoCanaryServiceBaseUrl
+          GO_CANARY_PERCENT: !Ref GoCanaryPercent
           GO_SERVICE_TIMEOUT_MS: !Ref GoServiceTimeoutMs
           AUTH_SECRET_ARN: !Ref AuthSecretArn
           PROFILE_EVENTS_TOPIC_ARN: !Ref ProfileEventsTopic
@@ -117,14 +136,21 @@ Resources:
         SubnetIds: !Ref PrivateSubnetIds
 
       Policies:
-        # 仅保留写入 CloudWatch Logs 和管理 Lambda VPC 网卡的基础权限。
-        # 这里故意没有 Secrets Manager 或 RDS 权限。
+        # 保留日志、VPC 网卡、登录 Secret、SNS 和业务指标所需权限。
+        # 这里故意没有数据库 Secret 或 RDS 权限，数据库仍只允许 Go 访问。
         - AWSLambdaBasicExecutionRole
         - AWSLambdaVPCAccessExecutionRole
         - AWSSecretsManagerGetSecretValuePolicy:
             SecretArn: !Ref AuthSecretArn
         - SNSPublishMessagePolicy:
             TopicName: !GetAtt ProfileEventsTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action: cloudwatch:PutMetricData
+              Resource: '*'
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace: HonoSam
 
       Events:
         ApiRoot:
@@ -166,12 +192,13 @@ Resources:
   IntroductionQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 90
+      # AWS 建议至少为 Worker timeout 的 6 倍：30 秒 * 6 = 180 秒。
+      VisibilityTimeout: 180
       MessageRetentionPeriod: 345600
       SqsManagedSseEnabled: true
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt IntroductionDeadLetterQueue.Arn
-        maxReceiveCount: 3
+        maxReceiveCount: 5
 
   ProfileEventsSubscription:
     Type: AWS::SNS::Subscription
@@ -208,7 +235,9 @@ Resources:
       Timeout: 30
       Environment:
         Variables:
+          # 异步消费第一阶段始终调用 stable，不参与 HTTP 灰度。
           GO_SERVICE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_STABLE_BASE_URL: !Ref GoServiceBaseUrl
           GO_SERVICE_TIMEOUT_MS: !Ref GoServiceTimeoutMs
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
       VpcConfig:
@@ -253,6 +282,27 @@ Resources:
       Dimensions:
         - Name: FunctionName
           Value: !Ref HonoApiFunction
+        - Name: Resource
+          Value: !Sub '${HonoApiFunction}:live'
+
+  # Hono 会把业务异常格式化为 HTTP 500，Lambda Errors 不会统计这种正常返回，
+  # 因此灰度期间同时观察应用上报的服务端错误指标。
+  HonoApi5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: 灰度期间 Hono HTTP API 返回 5xx 时触发 CodeDeploy 回滚
+      ActionsEnabled: !If [UseCanaryDeployment, true, false]
+      Namespace: HonoSam
+      MetricName: Http5xx
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: Service
+          Value: HonoApi
 
   SyntheticsArtifactBucket:
     Type: AWS::S3::Bucket
@@ -290,7 +340,13 @@ Resources:
               - Effect: Allow
                 Action:
                   - s3:PutObject
+                  - s3:GetObject
                 Resource: !Sub '${SyntheticsArtifactBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - xray:PutTraceSegments
+                Resource: '*'
               - Effect: Allow
                 Action:
                   - s3:GetBucketLocation
@@ -333,17 +389,34 @@ Resources:
           exports.handler = async () => {
             const page = await synthetics.getPage();
             const response = await page.goto(
-              'https://${PublicHttpApi}.execute-api.${AWS::Region}.amazonaws.com/health',
+              'https://${PublicHttpApi}.execute-api.${AWS::Region}.amazonaws.com/ready',
               { waitUntil: 'networkidle0', timeout: 30000 }
             );
             if (!response || response.status() !== 200) {
-              throw new Error('Health endpoint did not return HTTP 200');
+              throw new Error('Readiness endpoint did not return HTTP 200');
             }
             const payload = await page.evaluate(() => JSON.parse(document.body.innerText));
-            if (payload.ok !== true) {
-              throw new Error('Health endpoint payload is invalid');
+            if (payload.ok !== true || payload.database !== 'ready') {
+              throw new Error('Readiness endpoint payload is invalid');
             }
           };
+
+  ApiHealthCanaryFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateSyntheticsCanary
+    Properties:
+      AlarmDescription: Synthetics readiness 巡检失败或停止运行
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref ApiHealthCanary
 
 Outputs:
   ApiUrl:
@@ -363,7 +436,7 @@ Outputs:
     Value: !Ref IntroductionQueue
 
   IntroductionDeadLetterQueueUrl:
-    Description: 连续失败 3 次后进入的死信队列 URL
+    Description: 连续失败 5 次后进入的死信队列 URL
     Value: !Ref IntroductionDeadLetterQueue
 
   SyntheticsCanaryName:

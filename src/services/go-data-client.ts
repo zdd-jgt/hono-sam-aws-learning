@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto'
 
+import {
+  GoRoutingConfigurationError,
+  selectGoServiceTarget,
+  type GoRoutingHint,
+} from './go-routing'
+
 export type Profile = {
   id: number
   githubId: number
@@ -32,6 +38,12 @@ export type DeleteProfileResult = {
   profile: Profile
 }
 
+export type ServiceReadiness = {
+  ok: boolean
+  service: string
+  database: 'ready' | 'unavailable'
+}
+
 // Hono 用这个错误区分 Go 返回的业务错误和网络错误。
 export class GoDataServiceError extends Error {
   status: number
@@ -43,27 +55,33 @@ export class GoDataServiceError extends Error {
   }
 }
 
-function getBaseURL() {
-  // 本地开发访问 localhost；部署到 AWS 后改成 Cloud Map 私有 DNS。
-  return (process.env.GO_SERVICE_BASE_URL || 'http://localhost:3001').replace(/\/$/, '')
-}
-
 function getTimeoutMs() {
   const configured = Number(process.env.GO_SERVICE_TIMEOUT_MS || 5000)
   return Number.isFinite(configured) && configured > 0 ? configured : 5000
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
+async function request<T>(
+  path: string,
+  options?: RequestInit,
+  routingHint: GoRoutingHint = {},
+): Promise<T> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), getTimeoutMs())
+  const requestId = randomUUID()
 
   try {
-    const response = await fetch(`${getBaseURL()}${path}`, {
+    const target = selectGoServiceTarget(requestId, routingHint)
+    console.info('Go service request routed', {
+      deployment: target.deployment,
+      path,
+      requestId,
+    })
+    const response = await fetch(`${target.baseURL}${path}`, {
       ...options,
       signal: controller.signal,
       headers: {
         Accept: 'application/json',
-        'X-Request-Id': randomUUID(),
+        'X-Request-Id': requestId,
         ...options?.headers,
       },
     })
@@ -79,6 +97,9 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   } catch (error) {
     if (error instanceof GoDataServiceError) {
       throw error
+    }
+    if (error instanceof GoRoutingConfigurationError) {
+      throw new GoDataServiceError(error.message, 503)
     }
     if (error instanceof Error && error.name === 'AbortError') {
       throw new GoDataServiceError('Go data service timeout', 504)
@@ -97,30 +118,39 @@ function jsonRequest(method: 'POST' | 'PATCH', body: unknown): RequestInit {
   }
 }
 
-export function listProfiles() {
-  return request<Profile[]>('/internal/profiles')
+export function listProfiles(routingHint?: GoRoutingHint) {
+  return request<Profile[]>('/internal/profiles', undefined, routingHint)
 }
 
-export function getProfile(id: number) {
-  return request<Profile>(`/internal/profiles/${id}`)
+// Hono 的公开 readiness 会调用这个内部接口，确认 Go 与 PostgreSQL 都可用。
+export function getServiceReadiness() {
+  return request<ServiceReadiness>('/internal/ready', undefined, { forceDeployment: 'stable' })
 }
 
-export function createProfile(input: ProfileInput) {
-  return request<Profile>('/internal/profiles', jsonRequest('POST', input))
+export function getProfile(id: number, routingHint?: GoRoutingHint) {
+  return request<Profile>(`/internal/profiles/${id}`, undefined, routingHint)
 }
 
-export function upsertGitHubProfile(input: ProfileInput) {
-  return request<Profile>('/internal/profiles/upsert', jsonRequest('POST', input))
+export function createProfile(input: ProfileInput, routingHint?: GoRoutingHint) {
+  return request<Profile>('/internal/profiles', jsonRequest('POST', input), routingHint)
 }
 
-export function updateProfile(id: number, input: ProfileUpdate) {
-  return request<Profile>(`/internal/profiles/${id}`, jsonRequest('PATCH', input))
+export function upsertGitHubProfile(input: ProfileInput, routingHint?: GoRoutingHint) {
+  return request<Profile>('/internal/profiles/upsert', jsonRequest('POST', input), routingHint)
 }
 
-export function deleteProfile(id: number) {
-  return request<DeleteProfileResult>(`/internal/profiles/${id}`, { method: 'DELETE' })
+export function updateProfile(id: number, input: ProfileUpdate, routingHint?: GoRoutingHint) {
+  return request<Profile>(`/internal/profiles/${id}`, jsonRequest('PATCH', input), routingHint)
 }
 
-export function generateIntroduction(id: number) {
-  return request<Profile>(`/internal/profiles/${id}/introduction`, { method: 'POST' })
+export function deleteProfile(id: number, routingHint?: GoRoutingHint) {
+  return request<DeleteProfileResult>(`/internal/profiles/${id}`, { method: 'DELETE' }, routingHint)
+}
+
+export function generateIntroduction(id: number, routingHint?: GoRoutingHint) {
+  return request<Profile>(
+    `/internal/profiles/${id}/introduction`,
+    { method: 'POST' },
+    routingHint,
+  )
 }

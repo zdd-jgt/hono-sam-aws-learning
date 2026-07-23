@@ -18,7 +18,9 @@ export function parseProfileSavedEvent(body: string): ProfileSavedEvent {
 }
 
 export function createProfileEventHandler(
-  generate: (profileId: number) => Promise<unknown> = generateIntroduction,
+  // 异步 Worker 会自动重试，第一阶段固定走 stable，避免灰度故障放大重复副作用。
+  generate: (profileId: number) => Promise<unknown> = (profileId) =>
+    generateIntroduction(profileId, { forceDeployment: 'stable' }),
 ) {
   return async (event: SQSEvent): Promise<SQSBatchResponse> => {
     const batchItemFailures: SQSBatchResponse['batchItemFailures'] = []

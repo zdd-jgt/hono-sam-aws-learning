@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib'
 
+import { GoCanaryStack } from '../lib/go-canary-stack.js'
 import { PreviewMigrationStack } from '../lib/preview-migration-stack.js'
 import { PreviewRouterStack } from '../lib/preview-router-stack.js'
 import { PrEnvironmentStack } from '../lib/pr-environment-stack.js'
@@ -81,6 +82,31 @@ if (mode === 'shared') {
     cloudMapNamespaceId: requiredContext('cloudMapNamespaceId'),
     cloudMapNamespaceName: requiredContext('cloudMapNamespaceName'),
   })
+} else if (mode === 'go-canary') {
+  new GoCanaryStack(app, 'HonoSamGoCanary', {
+    env,
+    stackName: 'hono-sam-go-canary',
+    description: 'Optional production Go canary service for application-level traffic splitting',
+    vpcId: requiredContext('vpcId'),
+    availabilityZones: listContext('availabilityZones'),
+    privateSubnetIds: listContext('privateSubnetIds'),
+    privateSubnetRouteTableIds: listContext('privateSubnetRouteTableIds'),
+    goSecurityGroupId: requiredContext('goSecurityGroupId'),
+    ecsClusterName: requiredContext('ecsClusterName'),
+    ecrRepositoryName: requiredContext('ecrRepositoryName'),
+    goImageTag: requiredContext('goImageTag'),
+    databaseSecretArn: requiredContext('databaseSecretArn'),
+    databaseHost: requiredContext('databaseHost'),
+    databaseName: requiredContext('databaseName'),
+    cloudMapNamespaceId: requiredContext('cloudMapNamespaceId'),
+    cloudMapNamespaceName: requiredContext('cloudMapNamespaceName'),
+    desiredCount: Number(requiredContext('desiredCount')),
+    tags: {
+      Project: 'hono-sam-learning',
+      Environment: 'production-canary',
+      ManagedBy: 'cdk',
+    },
+  })
 } else {
-  throw new Error('CDK context mode must be shared, migrations or pr')
+  throw new Error('CDK context mode must be shared, migrations, pr or go-canary')
 }
