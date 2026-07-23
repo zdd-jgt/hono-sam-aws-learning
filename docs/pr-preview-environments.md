@@ -27,6 +27,10 @@ Header/对外部署键  feature-20260711
 Hono Lambda       hono-sam-preview-feature-20260711-api
 ```
 
+预览资源只使用 Git 分支名和 PR 编号生成，不使用 PR 标题。PR 标题可以正常描述本次
+改动，例如“增加 Go 灰度路由”，不必再以分支名开头。分支名仍需符合
+`feature-YYYY-MMDD` 格式，因为它会进入 Header、Lambda 名称和数据库 Schema。
+
 Header 只是路由选择信息，不是身份认证。Router 的 IAM 权限还必须限制为只能调用 `hono-sam-preview-*`，外部 Fork PR 也不能得到部署权限。
 
 ## 工具边界
@@ -85,6 +89,20 @@ infra/**, cdk.json                 -> infra_changed
 - 基础设施变化：执行 CDK synth/diff，通过安全检查后更新后端。
 - 共享 Router 或 CodeBuild migration Stack 变化：CI 验证代码后阻止 PR 自动部署，必须合并后由管理员手动更新共享 Stack。
 - 多部分变化：只运行对应 Job，最后统一执行一次预览地址健康检查。
+
+共享基础设施拦截只匹配 Router、migration Stack 及其专用入口文件：
+
+```txt
+src/preview-router.ts
+infra/lib/preview-router-stack.ts
+infra/lib/preview-migration-stack.ts
+infra/bin/preview-shared.ts
+infra/bin/preview-migrations.ts
+```
+
+`infra/bin/go-canary.ts`、`infra/bin/preview-pr.ts` 和公共调度入口
+`infra/bin/app.ts` 不属于共享 Router/CodeBuild。修改 Go Canary 或单个 PR
+资源时，不会再因为共用一个 `app.ts` 而被误判为“共享基础设施变化”。
 
 后端更新保持同一个 PR API Gateway 地址；前端通过同源 `/api` 代理访问它，因此后端更新时不需要重新打包前端。
 

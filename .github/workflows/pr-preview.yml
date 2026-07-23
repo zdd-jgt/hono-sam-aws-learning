@@ -24,7 +24,6 @@ jobs:
         shell: bash
         env:
           BRANCH_NAME: ${{ github.head_ref }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -36,10 +35,6 @@ jobs:
           fi
           if (( ${#BRANCH_NAME} > 40 )); then
             echo "分支名不能超过 40 个字符，否则 Lambda 函数名会超长" >&2
-            exit 1
-          fi
-          if [[ "$PR_TITLE" != "$BRANCH_NAME"* ]]; then
-            echo "PR 标题必须以分支名开头，例如：$BRANCH_NAME: 增加个人介绍" >&2
             exit 1
           fi
 
@@ -100,7 +95,7 @@ jobs:
             esac
             # 共享 Router 和 migration runner 不属于单个 PR Stack，不能伪装成已随 PR 部署。
             case "$file" in
-              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/app.ts) shared=true ;;
+              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/preview-shared.ts|infra/bin/preview-migrations.ts) shared=true ;;
             esac
           done <<< "$changed_files"
 
