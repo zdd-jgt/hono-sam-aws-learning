@@ -27,6 +27,7 @@ export interface PrEnvironmentStackProps extends cdk.StackProps {
   ecrRepositoryName: string
   goImageTag: string
   databaseSecretArn: string
+  authSecretArn: string
   databaseHost: string
   databaseName: string
   cloudMapNamespaceId: string
@@ -98,6 +99,11 @@ export class PrEnvironmentStack extends cdk.Stack {
       this,
       'SharedDatabaseSecret',
       props.databaseSecretArn,
+    )
+    const authSecret = secretsmanager.Secret.fromSecretCompleteArn(
+      this,
+      'SharedAuthSecret',
+      props.authSecretArn,
     )
 
     const taskRole = new iam.Role(this, 'GoTaskRole', {
@@ -189,6 +195,7 @@ export class PrEnvironmentStack extends cdk.Stack {
       environment: {
         GO_SERVICE_BASE_URL: `http://${names.cloudMapServiceName}.${props.cloudMapNamespaceName}:8080`,
         GO_SERVICE_TIMEOUT_MS: '5000',
+        AUTH_SECRET_ARN: props.authSecretArn,
         AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1',
       },
       bundling: {
@@ -197,6 +204,8 @@ export class PrEnvironmentStack extends cdk.Stack {
         target: 'node24',
       },
     })
+    // PR Hono 与正式环境共用管理员账号，但只获得读取这一个 Secret 的权限。
+    authSecret.grantRead(honoFunction)
     honoFunction.node.addDependency(goService, honoLogGroup)
 
     cdk.Tags.of(this).add('Project', 'hono-sam-learning')

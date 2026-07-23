@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib'
 
-import { PreviewMigrationStack } from '../lib/preview-migration-stack.js'
-import { PreviewRouterStack } from '../lib/preview-router-stack.js'
-import { PrEnvironmentStack } from '../lib/pr-environment-stack.js'
+import { createGoCanaryStack } from './go-canary.js'
+import { createPreviewMigrationsStack } from './preview-migrations.js'
+import { createPreviewPrStack } from './preview-pr.js'
+import { createPreviewSharedStack } from './preview-shared.js'
 
 const app = new cdk.App()
 const mode = app.node.tryGetContext('mode') ?? 'shared'
 
-const env = {
+export const env = {
   account: process.env.CDK_DEFAULT_ACCOUNT,
   region: process.env.CDK_DEFAULT_REGION ?? 'ap-northeast-1',
 }
 
-function requiredContext(name: string): string {
+export function requiredContext(name: string): string {
   const value = app.node.tryGetContext(name)
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(`Missing CDK context: -c ${name}=...`)
@@ -21,65 +22,19 @@ function requiredContext(name: string): string {
   return value.trim()
 }
 
-function listContext(name: string): string[] {
+export function listContext(name: string): string[] {
   return requiredContext(name).split(',').map((value) => value.trim()).filter(Boolean)
 }
 
+// 这里只负责选择入口；各类 Stack 的配置放在独立文件中，方便 PR 流程准确判断影响范围。
 if (mode === 'shared') {
-  new PreviewRouterStack(app, 'HonoSamPreviewRouter', {
-    env,
-    description: 'Shared HTTP API and Lambda router for PR preview environments',
-    tags: {
-      Project: 'hono-sam-learning',
-      Environment: 'preview-shared',
-      ManagedBy: 'cdk',
-    },
-  })
+  createPreviewSharedStack(app, env)
 } else if (mode === 'migrations') {
-  new PreviewMigrationStack(app, 'HonoSamPreviewMigrations', {
-    env,
-    stackName: 'hono-sam-preview-migrations',
-    description: 'Shared VPC CodeBuild runner for PR preview database migrations',
-    vpcId: requiredContext('vpcId'),
-    availabilityZones: listContext('availabilityZones'),
-    privateSubnetIds: listContext('privateSubnetIds'),
-    privateSubnetRouteTableIds: listContext('privateSubnetRouteTableIds'),
-    databaseSecurityGroupId: requiredContext('databaseSecurityGroupId'),
-    databaseSecretArn: requiredContext('databaseSecretArn'),
-    databaseHost: requiredContext('databaseHost'),
-    databaseName: requiredContext('databaseName'),
-    repositoryUrl: 'https://github.com/zdd-jgt/hono-sam-aws-learning.git',
-    tags: {
-      Project: 'hono-sam-learning',
-      Environment: 'preview-shared',
-      ManagedBy: 'cdk',
-    },
-  })
+  createPreviewMigrationsStack(app, env, requiredContext, listContext)
 } else if (mode === 'pr') {
-  const branchName = requiredContext('branchName')
-  const pullRequestNumber = Number(requiredContext('pullRequestNumber'))
-
-  new PrEnvironmentStack(app, `HonoSamPreviewPr${pullRequestNumber}`, {
-    env,
-    stackName: `hono-sam-pr-${pullRequestNumber}`,
-    description: `Ephemeral preview backend for ${branchName} PR #${pullRequestNumber}`,
-    branchName,
-    pullRequestNumber,
-    vpcId: requiredContext('vpcId'),
-    availabilityZones: listContext('availabilityZones'),
-    privateSubnetIds: listContext('privateSubnetIds'),
-    privateSubnetRouteTableIds: listContext('privateSubnetRouteTableIds'),
-    lambdaSecurityGroupId: requiredContext('lambdaSecurityGroupId'),
-    goSecurityGroupId: requiredContext('goSecurityGroupId'),
-    ecsClusterName: requiredContext('ecsClusterName'),
-    ecrRepositoryName: requiredContext('ecrRepositoryName'),
-    goImageTag: requiredContext('goImageTag'),
-    databaseSecretArn: requiredContext('databaseSecretArn'),
-    databaseHost: requiredContext('databaseHost'),
-    databaseName: requiredContext('databaseName'),
-    cloudMapNamespaceId: requiredContext('cloudMapNamespaceId'),
-    cloudMapNamespaceName: requiredContext('cloudMapNamespaceName'),
-  })
+  createPreviewPrStack(app, env, requiredContext, listContext)
+} else if (mode === 'go-canary') {
+  createGoCanaryStack(app, env, requiredContext, listContext)
 } else {
-  throw new Error('CDK context mode must be shared, migrations or pr')
+  throw new Error('CDK context mode must be shared, migrations, pr or go-canary')
 }

@@ -1,4 +1,4 @@
-import type { DeleteProfileResponse, HealthResponse, Profile } from './types'
+import type { DeleteProfileResponse, HealthResponse, Profile, SessionResponse } from './types'
 
 const configuredBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim()
 const API_BASE_URL = (configuredBaseUrl || '/api').replace(/\/$/, '')
@@ -17,6 +17,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   // 生产环境和本地都只调用 Hono；Go 服务仅允许 Hono 在 VPC 内访问。
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
+    credentials: 'include',
     headers: {
       Accept: 'application/json',
       ...options?.headers,
@@ -33,6 +34,22 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   }
 
   return data as T
+}
+
+export function getSession() {
+  return request<SessionResponse>('/auth/session')
+}
+
+export function login(username: string, password: string) {
+  return request<SessionResponse>('/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export function logout() {
+  return request<SessionResponse>('/auth/logout', { method: 'POST' })
 }
 
 export async function checkHealth() {

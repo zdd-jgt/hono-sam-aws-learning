@@ -3,6 +3,37 @@ name: Deploy Hono SAM API
 on:
   # 正式环境也只允许人工从 Actions 页面启动，push 到 main 不再自动部署。
   workflow_dispatch:
+    inputs:
+      enable_synthetics_canary:
+        description: '创建并启动 CloudWatch Synthetics readiness 巡检（会产生费用）'
+        required: true
+        type: boolean
+        default: false
+      synthetics_schedule_expression:
+        description: 'Synthetics 调度表达式'
+        required: true
+        type: string
+        default: 'rate(15 minutes)'
+      enable_canary_deployment:
+        description: '启用 Lambda 10% / 5 分钟灰度发布（会创建 CodeDeploy 与告警资源）'
+        required: true
+        type: boolean
+        default: false
+      enable_profile_events_messaging:
+        description: '创建 SNS/SQS/死信队列和异步 Worker（会产生资源与用量费用）'
+        required: true
+        type: boolean
+        default: false
+      enable_api_alarms:
+        description: '创建 Hono Lambda/HTTP 5xx 告警（启用 Lambda 灰度时会自动创建）'
+        required: true
+        type: boolean
+        default: false
+      go_canary_percent:
+        description: 'Go Canary 流量百分比（0-100）；首次部署保持 0'
+        required: true
+        type: number
+        default: 0
 
 permissions:
   id-token: write
@@ -13,8 +44,16 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      AWS_REGION: ap-northeast-1
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-1' }}
       STACK_NAME: hono-sam-github-crud
+      PRIVATE_SUBNET_IDS: ${{ vars.PRIVATE_SUBNET_IDS }}
+      LAMBDA_SECURITY_GROUP_ID: ${{ vars.LAMBDA_SECURITY_GROUP_ID }}
+      GO_SERVICE_BASE_URL: ${{ vars.GO_SERVICE_BASE_URL }}
+      GO_CANARY_SERVICE_BASE_URL: ${{ vars.GO_CANARY_SERVICE_BASE_URL }}
+      GO_CANARY_PERCENT: ${{ inputs.go_canary_percent }}
+      FRONTEND_ALLOWED_ORIGIN: ${{ vars.FRONTEND_ALLOWED_ORIGIN }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      AUTH_SECRET_ARN: ${{ secrets.AUTH_SECRET_ARN }}
 
     steps:
       - name: Checkout
@@ -23,16 +62,42 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
+      - name: Validate deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in \
+            PRIVATE_SUBNET_IDS \
+            LAMBDA_SECURITY_GROUP_ID \
+            GO_SERVICE_BASE_URL \
+            FRONTEND_ALLOWED_ORIGIN \
+            AWS_ROLE_ARN \
+            AUTH_SECRET_ARN
+          do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing GitHub Actions variable or secret: $name"
+              exit 1
+            fi
+          done
+          if ! [[ "$GO_CANARY_PERCENT" =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
+            echo "::error::go_canary_percent must be an integer from 0 to 100"
+            exit 1
+          fi
+          if [ "$GO_CANARY_PERCENT" -gt 0 ] && [ -z "${GO_CANARY_SERVICE_BASE_URL:-}" ]; then
+            echo "::error::GO_CANARY_SERVICE_BASE_URL is required when Go canary traffic is enabled"
+            exit 1
+          fi
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v5
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Setup SAM CLI
@@ -50,5 +115,15 @@ jobs:
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
             --parameter-overrides \
-              DatabaseSecretArn='${{ secrets.DATABASE_SECRET_ARN }}' \
-              DatabaseHost='${{ secrets.DB_HOST }}'
+              PrivateSubnetIds="$PRIVATE_SUBNET_IDS" \
+              LambdaSecurityGroupId="$LAMBDA_SECURITY_GROUP_ID" \
+              GoServiceBaseUrl="$GO_SERVICE_BASE_URL" \
+              GoCanaryServiceBaseUrl="$GO_CANARY_SERVICE_BASE_URL" \
+              GoCanaryPercent="$GO_CANARY_PERCENT" \
+              FrontendAllowedOrigin="$FRONTEND_ALLOWED_ORIGIN" \
+              AuthSecretArn="$AUTH_SECRET_ARN" \
+              EnableSyntheticsCanary='${{ inputs.enable_synthetics_canary }}' \
+              SyntheticsScheduleExpression='${{ inputs.synthetics_schedule_expression }}' \
+              EnableCanaryDeployment='${{ inputs.enable_canary_deployment }}' \
+              EnableProfileEventsMessaging='${{ inputs.enable_profile_events_messaging }}' \
+              EnableApiAlarms='${{ inputs.enable_api_alarms }}'

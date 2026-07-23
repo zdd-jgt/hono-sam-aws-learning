@@ -32,6 +32,9 @@
 - **esbuild**：将 TypeScript 打包成 Lambda 可运行的 JavaScript
 - **AWS CLI**：本地访问和管理 AWS 资源的命令行工具
 
+当前还包含登录会话、Profile 保存后的 SNS/SQS 异步介绍生成，以及可选的
+CloudWatch Synthetics 巡检和 Lambda Canary 灰度发布。
+
 ## 当前功能
 
 ### 页面
@@ -57,6 +60,15 @@ GET /health
 ```
 
 用于确认服务是否正常运行。
+
+### 技术就绪检查
+
+```txt
+GET /ready
+```
+
+该接口会继续检查 `Hono Lambda -> Go ECS -> PostgreSQL` 链路。只有 Go 服务和
+数据库都可用时才返回 HTTP 200；CloudWatch Synthetics 使用它做技术巡检。
 
 ### GitHub 连通性测试
 
@@ -169,9 +181,17 @@ GO_SERVICE_BASE_URL=http://localhost:3001
 GO_SERVICE_TIMEOUT_MS=5000
 GO_PORT=3001
 GO_DB_MAX_CONNECTIONS=10
+# 本地学习默认使用 admin/123456；也可以显式覆盖下面三个变量
+# AUTH_USERNAME=admin
+# AUTH_PASSWORD=change-me
+# AUTH_SESSION_SECRET=local-only-secret
 ```
 
 不要把 `.env` 提交到 GitHub。
+
+云端必须配置 `AuthSecretArn`，SecretString 使用 JSON 字段
+`username`、`password`、`sessionSecret`。不要把云端密码、Token 或 Secret
+内容写进参数文件、日志或仓库。
 
 ### 3. 安装依赖
 
@@ -248,12 +268,56 @@ sam deploy --config-file samconfig.local.toml
 使用本地环境参数将项目部署到 AWS。`samconfig.toml` 只保存团队可共享的
 通用设置；直接执行 `sam deploy` 不会带入当前账号的具体资源 ID。
 
+`EnableSyntheticsCanary`、`EnableCanaryDeployment`、
+`EnableProfileEventsMessaging` 和 `EnableApiAlarms` 默认都是 `false`。只有
+明确确认费用、权限和流量策略后，才通过本地参数打开。
+`EnableCanaryDeployment=true` 时会自动创建回滚告警，不需要再单独打开
+`EnableApiAlarms`。
+
+正式环境 GitHub Actions 工作流当前未绑定 GitHub Environment，需要在仓库级
+`Settings -> Secrets and variables -> Actions` 中配置：
+
+- Secret：`AWS_ROLE_ARN`、`AUTH_SECRET_ARN`
+- Variable：`AWS_REGION`、`PRIVATE_SUBNET_IDS`、`LAMBDA_SECURITY_GROUP_ID`
+- Variable：`GO_SERVICE_BASE_URL`、`FRONTEND_ALLOWED_ORIGIN`
+- 可选 Variable：`GO_CANARY_SERVICE_BASE_URL`（Canary ECS 创建后才配置）
+
+Synthetics、消息链路、API 告警和灰度开关都在手动运行
+`Deploy Hono SAM API` 时选择，默认关闭。
+其中 `enable_canary_deployment` 控制 Hono Lambda 版本灰度，
+`go_canary_percent` 控制 Hono 对 Go stable/canary 的应用层分流，两者不是
+同一个开关。Go 灰度首次部署必须保持 `0`，详见
+`docs/feature-go-canary.md`。
+工作流会在构建前检查必需配置，缺失时立即停止，不会带着空参数部署。
+`preview` Environment 中的 `PREVIEW_*` 配置只供 PR 临时环境工作流使用，不能
+替代这里的正式环境配置。
+
+Synthetics 产物 Bucket 为避免删除非空 Bucket 导致 Stack 删除失败而保留策略。
+删除模板 Stack 后，如不再需要巡检产物，请先确认保留期限，再手动清空并删除
+对应的 `hono-sam-api-health` Artifact Bucket。
+
+本地代码验证：
+
+```bash
+npm run typecheck
+npm test
+npm --prefix frontend run lint
+npm --prefix frontend run build
+npm --prefix infra run build
+npm --prefix infra run synth -- --quiet -c mode=shared
+sam validate --lint
+sam build
+```
+
 ## AWS 架构
 
-当前 `template.yaml` 只管理：
+当前 `template.yaml` 管理：
 
 - API Gateway HTTP API
-- AWS Lambda
+- Hono Lambda 与 SQS Worker Lambda
+- SNS、SQS 和死信队列
+- 可选的 CloudWatch Synthetics、S3 产物 Bucket 与失败告警
+- 可选的 Lambda CodeDeploy 灰度发布和回滚告警
 
 VPC、子网、NAT Gateway、安全组、RDS、Secrets Manager、ECR、ECS 和 Cloud Map
 当前是手工创建的共享基础设施。PR migration 使用单独部署一次的共享 CodeBuild
@@ -265,6 +329,8 @@ VPC、子网、NAT Gateway、安全组、RDS、Secrets Manager、ECR、ECS 和 C
 Browser
   -> API Gateway
   -> Lambda in private subnets
+      -> SNS -> SQS -> Worker Lambda
+          -> Go ECS -> RDS
       -> GitHub API through NAT Gateway
       -> Go ECS through Cloud Map
           -> RDS PostgreSQL in private subnets
@@ -289,8 +355,12 @@ PR 临时环境的目标架构、按目录构建规则和自动销毁边界见 `
 - **API Gateway**：按请求量计费
 - **Lambda**：按请求次数和执行时间计费
 - **ECS Fargate**：运行中的 Go Task 按 CPU 和内存计费
+- **Go Canary Fargate**：灰度期间额外的 Canary Task 会增加一份运行成本
 - **CodeBuild**：执行 PR migration 和 Schema 清理时按构建时长计费
 - **CloudWatch Logs**：按日志写入和存储计费
+- **SNS / SQS**：异步 Profile 事件按请求量计费
+- **CloudWatch Synthetics / S3**：启用巡检后按运行次数和产物存储计费
+- **CloudWatch Alarm / CodeDeploy**：启用灰度时会创建回滚监控资源
 
 如果只是临时学习，部署后不用时应及时删除 AWS Stack，避免 NAT Gateway 或 RDS 持续计费。
 

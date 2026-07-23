@@ -3,7 +3,8 @@ Transform: AWS::Serverless-2016-10-31
 Description: Hono public API that calls the private Go data service through Cloud Map
 
 # 网络、RDS、ECS、Cloud Map 和安全组已经手动创建。
-# 这个 SAM 模板只管理 Hono Lambda 和它的 HTTP API，避免重复创建付费资源。
+# 这个 SAM 模板管理 Hono API、异步消息链路，以及可选的巡检和灰度资源；
+# 网络、数据库、ECS 与 Cloud Map 等共享基础设施不在这里重复创建。
 
 Globals:
   Function:
@@ -24,7 +25,19 @@ Parameters:
   GoServiceBaseUrl:
     Type: String
     Default: http://go.hono-sam.internal:8080
-    Description: Cloud Map 中 Go 数据服务的私有 DNS 地址
+    Description: Cloud Map 中 Go stable 数据服务的私有 DNS 地址
+
+  GoCanaryServiceBaseUrl:
+    Type: String
+    Default: ''
+    Description: Cloud Map 中 Go canary 数据服务地址；未创建 Canary 时留空
+
+  GoCanaryPercent:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 100
+    Description: Hono 转发到 Go canary 的流量百分比，默认 0 表示关闭
 
   GoServiceTimeoutMs:
     Type: Number
@@ -38,6 +51,47 @@ Parameters:
     Default: http://localhost:5173
     Description: 允许调用 HTTP API 的前端 Origin，部署 Cloudflare Pages 后改为实际站点地址
 
+  AuthSecretArn:
+    Type: String
+    Description: Secrets Manager 中管理员登录凭据的 ARN，JSON 必须包含 username、password、sessionSecret
+
+  EnableSyntheticsCanary:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 是否创建并启动会产生费用的 CloudWatch Synthetics 巡检
+
+  SyntheticsScheduleExpression:
+    Type: String
+    Default: rate(15 minutes)
+    Description: Synthetics 巡检频率，学习环境默认每 15 分钟一次
+
+  EnableCanaryDeployment:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 是否启用 Lambda 10% 流量、5 分钟的灰度发布
+
+  EnableProfileEventsMessaging:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 是否创建 SNS、SQS、死信队列和异步个人介绍 Worker
+
+  EnableApiAlarms:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 是否创建 Hono Lambda 和 HTTP 5xx 告警；启用 Lambda 灰度时会自动创建
+
+Conditions:
+  CreateSyntheticsCanary: !Equals [!Ref EnableSyntheticsCanary, 'true']
+  UseCanaryDeployment: !Equals [!Ref EnableCanaryDeployment, 'true']
+  CreateProfileEventsMessaging: !Equals [!Ref EnableProfileEventsMessaging, 'true']
+  CreateApiAlarms: !Or
+    - !Equals [!Ref EnableApiAlarms, 'true']
+    - !Equals [!Ref EnableCanaryDeployment, 'true']
+
 Resources:
   PublicHttpApi:
     Type: AWS::Serverless::HttpApi
@@ -49,12 +103,15 @@ Resources:
           - !Ref FrontendAllowedOrigin
         AllowHeaders:
           - Content-Type
+          # 仅已登录的管理员调试路由会读取这个 Header。
+          - X-Go-Deployment
         AllowMethods:
           - GET
           - POST
           - PATCH
           - DELETE
           - OPTIONS
+        AllowCredentials: true
         MaxAge: '600'
 
   HonoApiFunction:
@@ -64,6 +121,14 @@ Resources:
       Handler: src/lambda.handler
       Architectures:
         - arm64
+      AutoPublishAlias: live
+      # 默认关闭；开启后先给新版本 10% 流量，5 分钟无报警再全量。
+      DeploymentPreference:
+        Enabled: !If [UseCanaryDeployment, true, false]
+        Type: Canary10Percent5Minutes
+        Alarms:
+          - !If [UseCanaryDeployment, !Ref HonoCanaryErrorAlarm, !Ref AWS::NoValue]
+          - !If [UseCanaryDeployment, !Ref HonoApi5xxAlarm, !Ref AWS::NoValue]
 
       # 当前 AWS 账户的 Lambda 区域并发额度较低，不设置函数预留并发。
       # 否则会使账户剩余的非预留并发低于 AWS 要求的最小值，导致部署失败。
@@ -72,7 +137,13 @@ Resources:
         Variables:
           # Lambda 不再获取数据库 Secret，所有数据访问都交给 Go。
           GO_SERVICE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_STABLE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_CANARY_BASE_URL: !Ref GoCanaryServiceBaseUrl
+          GO_CANARY_PERCENT: !Ref GoCanaryPercent
           GO_SERVICE_TIMEOUT_MS: !Ref GoServiceTimeoutMs
+          AUTH_SECRET_ARN: !Ref AuthSecretArn
+          PROFILE_EVENTS_TOPIC_ARN: !If [CreateProfileEventsMessaging, !Ref ProfileEventsTopic, '']
+          ENABLE_API_METRICS: !If [CreateApiAlarms, 'true', 'false']
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
 
       VpcConfig:
@@ -82,10 +153,27 @@ Resources:
         SubnetIds: !Ref PrivateSubnetIds
 
       Policies:
-        # 仅保留写入 CloudWatch Logs 和管理 Lambda VPC 网卡的基础权限。
-        # 这里故意没有 Secrets Manager 或 RDS 权限。
+        # 保留日志、VPC 网卡和登录 Secret 权限；SNS 和指标权限由独立开关控制。
+        # 这里故意没有数据库 Secret 或 RDS 权限，数据库仍只允许 Go 访问。
         - AWSLambdaBasicExecutionRole
         - AWSLambdaVPCAccessExecutionRole
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref AuthSecretArn
+        - !If
+          - CreateProfileEventsMessaging
+          - SNSPublishMessagePolicy:
+              TopicName: !GetAtt ProfileEventsTopic.TopicName
+          - !Ref AWS::NoValue
+        - !If
+          - CreateApiAlarms
+          - Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: HonoSam
+          - !Ref AWS::NoValue
 
       Events:
         ApiRoot:
@@ -112,6 +200,255 @@ Resources:
         Target: es2022
         Sourcemap: true
 
+  # Profile 保存后先发布到 SNS，以后可以新增多个订阅者，不用改 Hono 主流程。
+  ProfileEventsTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateProfileEventsMessaging
+    Properties:
+      DisplayName: hono-sam-profile-events
+
+  IntroductionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: CreateProfileEventsMessaging
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  IntroductionQueue:
+    Type: AWS::SQS::Queue
+    Condition: CreateProfileEventsMessaging
+    Properties:
+      # AWS 建议至少为 Worker timeout 的 6 倍：30 秒 * 6 = 180 秒。
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IntroductionDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  ProfileEventsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: CreateProfileEventsMessaging
+    Properties:
+      TopicArn: !Ref ProfileEventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt IntroductionQueue.Arn
+      RawMessageDelivery: true
+
+  IntroductionQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: CreateProfileEventsMessaging
+    Properties:
+      Queues:
+        - !Ref IntroductionQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt IntroductionQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref ProfileEventsTopic
+
+  IntroductionWorkerFunction:
+    Type: AWS::Serverless::Function
+    Condition: CreateProfileEventsMessaging
+    Properties:
+      CodeUri: .
+      Handler: src/profile-event-worker.handler
+      Architectures:
+        - arm64
+      Timeout: 30
+      Environment:
+        Variables:
+          # 异步消费第一阶段始终调用 stable，不参与 HTTP 灰度。
+          GO_SERVICE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_STABLE_BASE_URL: !Ref GoServiceBaseUrl
+          GO_SERVICE_TIMEOUT_MS: !Ref GoServiceTimeoutMs
+          AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds: !Ref PrivateSubnetIds
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - AWSLambdaVPCAccessExecutionRole
+        - SQSPollerPolicy:
+            QueueName: !GetAtt IntroductionQueue.QueueName
+      Events:
+        ProfileSavedMessages:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IntroductionQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints:
+          - src/profile-event-worker.ts
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+
+  HonoCanaryErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateApiAlarms
+    Properties:
+      AlarmDescription: 灰度期间 Hono Lambda 出现错误时触发 CodeDeploy 回滚
+      ActionsEnabled: !If [UseCanaryDeployment, true, false]
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref HonoApiFunction
+        - Name: Resource
+          Value: !Sub '${HonoApiFunction}:live'
+
+  # Hono 会把业务异常格式化为 HTTP 500，Lambda Errors 不会统计这种正常返回，
+  # 因此灰度期间同时观察应用上报的服务端错误指标。
+  HonoApi5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateApiAlarms
+    Properties:
+      AlarmDescription: 灰度期间 Hono HTTP API 返回 5xx 时触发 CodeDeploy 回滚
+      ActionsEnabled: !If [UseCanaryDeployment, true, false]
+      Namespace: HonoSam
+      MetricName: Http5xx
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: Service
+          Value: HonoApi
+
+  SyntheticsArtifactBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateSyntheticsCanary
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireCanaryArtifacts
+            Status: Enabled
+            ExpirationInDays: 14
+
+  SyntheticsCanaryRole:
+    Type: AWS::IAM::Role
+    Condition: CreateSyntheticsCanary
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteSyntheticsResults
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub '${SyntheticsArtifactBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - xray:PutTraceSegments
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                Resource: !GetAtt SyntheticsArtifactBucket.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: CloudWatchSynthetics
+
+  ApiHealthCanary:
+    Type: AWS::Synthetics::Canary
+    Condition: CreateSyntheticsCanary
+    Properties:
+      Name: hono-sam-api-health
+      ArtifactS3Location: !Sub 's3://${SyntheticsArtifactBucket}/hono-sam-api-health'
+      ExecutionRoleArn: !GetAtt SyntheticsCanaryRole.Arn
+      RuntimeVersion: syn-nodejs-puppeteer-16.1
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: !Ref SyntheticsScheduleExpression
+        DurationInSeconds: 0
+      RunConfig:
+        TimeoutInSeconds: 60
+        MemoryInMB: 960
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 14
+      Code:
+        Handler: apiHealth.handler
+        Script: !Sub |
+          const synthetics = require('@aws/synthetics-puppeteer');
+
+          exports.handler = async () => {
+            const page = await synthetics.getPage();
+            const response = await page.goto(
+              'https://${PublicHttpApi}.execute-api.${AWS::Region}.amazonaws.com/ready',
+              { waitUntil: 'networkidle0', timeout: 30000 }
+            );
+            if (!response || response.status() !== 200) {
+              throw new Error('Readiness endpoint did not return HTTP 200');
+            }
+            const payload = await page.evaluate(() => JSON.parse(document.body.innerText));
+            if (payload.ok !== true || payload.database !== 'ready') {
+              throw new Error('Readiness endpoint payload is invalid');
+            }
+          };
+
+  ApiHealthCanaryFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateSyntheticsCanary
+    Properties:
+      AlarmDescription: Synthetics readiness 巡检失败或停止运行
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref ApiHealthCanary
+
 Outputs:
   ApiUrl:
     Description: Cloudflare Pages 前端需要配置的 Hono HTTP API 根地址
@@ -120,3 +457,23 @@ Outputs:
   LambdaFunctionName:
     Description: Hono Lambda 函数名称
     Value: !Ref HonoApiFunction
+
+  ProfileEventsTopicArn:
+    Condition: CreateProfileEventsMessaging
+    Description: Profile 保存事件 SNS Topic ARN
+    Value: !Ref ProfileEventsTopic
+
+  IntroductionQueueUrl:
+    Condition: CreateProfileEventsMessaging
+    Description: 生成个人介绍的 SQS 队列 URL
+    Value: !Ref IntroductionQueue
+
+  IntroductionDeadLetterQueueUrl:
+    Condition: CreateProfileEventsMessaging
+    Description: 连续失败 5 次后进入的死信队列 URL
+    Value: !Ref IntroductionDeadLetterQueue
+
+  SyntheticsCanaryName:
+    Condition: CreateSyntheticsCanary
+    Description: CloudWatch Synthetics 巡检名称
+    Value: !Ref ApiHealthCanary

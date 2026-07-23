@@ -1,10 +1,11 @@
 # PR Preview CDK
 
-这里管理三种 Stack：
+这里管理四种 Stack：
 
 - `mode=shared`：一个共享 HTTP API 和一个 Preview Router Lambda。
 - `mode=migrations`：一个进入私有子网的共享 CodeBuild migration 项目。
 - `mode=pr`：一个 PR 的 Hono Lambda、Go ECS Service、Task Definition、Cloud Map Service 和日志组。
+- `mode=go-canary`：可选的正式 Go Canary ECS Service，不接管现有 stable Service。
 
 VPC、私有子网、NAT、RDS、ECS Cluster、ECR 和 Cloud Map Namespace 均作为现有
 共享资源导入，不会在每个 PR 中重复创建。`mode=migrations` 会创建 CodeBuild
@@ -67,6 +68,7 @@ ecsClusterName
 ecrRepositoryName
 goImageTag
 databaseSecretArn
+authSecretArn                         管理员登录 Secret ARN
 databaseHost
 databaseName
 cloudMapNamespaceId
@@ -90,6 +92,7 @@ npm --prefix infra run synth -- --quiet \
   -c ecrRepositoryName=hono-sam-go-service \
   -c goImageTag=pr-101 \
   -c databaseSecretArn=arn:aws:secretsmanager:REGION:ACCOUNT:secret:NAME \
+  -c authSecretArn=arn:aws:secretsmanager:REGION:ACCOUNT:secret:AUTH_NAME \
   -c databaseHost=example.rds.amazonaws.com \
   -c databaseName=hono_sam_learning \
   -c cloudMapNamespaceId=ns-xxxx \
@@ -106,3 +109,35 @@ npm --prefix infra run synth -- --quiet \
 
 GitHub OIDC、IAM Role、Environment Variables/Secrets、共享 Router Stack 和共享
 CodeBuild Stack 必须由用户配置完成后，自动部署才能真正运行。
+
+## 正式 Go Canary Stack
+
+`mode=go-canary` 只新增 `hono-sam-go-canary` ECS Service、Task Definition、
+Cloud Map Service、一周日志组和最小 Secret 读取角色。它引用现有
+VPC、私有子网、ECS Cluster、ECR、Go 安全组、RDS Secret 和 Cloud Map
+Namespace。
+
+下面命令只生成模板，示例 ID 不能用于真实部署：
+
+```bash
+npm --prefix infra run synth -- --quiet \
+  -c mode=go-canary \
+  -c vpcId=vpc-00000000000000000 \
+  -c availabilityZones=ap-northeast-1a,ap-northeast-1c \
+  -c privateSubnetIds=subnet-00000000000000001,subnet-00000000000000002 \
+  -c privateSubnetRouteTableIds=rtb-00000000000000001,rtb-00000000000000002 \
+  -c goSecurityGroupId=sg-00000000000000000 \
+  -c ecsClusterName=hono-sam-cluster \
+  -c ecrRepositoryName=hono-sam-go-service \
+  -c goImageTag=canary-example-sha \
+  -c databaseSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:example-AbCd12 \
+  -c databaseHost=example.rds.amazonaws.com \
+  -c databaseName=hono_sam_learning \
+  -c cloudMapNamespaceId=ns-00000000000000000 \
+  -c cloudMapNamespaceName=hono-sam.internal \
+  -c desiredCount=0
+```
+
+`desiredCount=0` 用于先检查 CloudFormation 模板；要运行 Canary 才改为
+`1`，此时会产生 Fargate 费用。真实 `cdk deploy` 之前还必须确认 IAM
+权限、共享资源 ID 和数据库 migration 兼容性。

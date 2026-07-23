@@ -93,10 +93,6 @@ jobs:
               core.setFailed('PR 分支名不符合 feature-20260711 格式或超过 40 个字符')
               return
             }
-            if (!pull.title.startsWith(pull.head.ref)) {
-              core.setFailed(`PR 标题必须以 ${pull.head.ref} 开头`)
-              return
-            }
 
             const expectedSha = (process.env.EXPECTED_SHA ?? '').trim()
             if (expectedSha && expectedSha !== pull.head.sha) {
@@ -165,7 +161,7 @@ jobs:
           shared_files="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
           while IFS= read -r file; do
             case "$file" in
-              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/app.ts) shared=true ;;
+              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/preview-shared.ts|infra/bin/preview-migrations.ts) shared=true ;;
             esac
           done <<< "$shared_files"
 
@@ -267,6 +263,7 @@ jobs:
       ECR_REPOSITORY_NAME: ${{ vars.PREVIEW_ECR_REPOSITORY_NAME }}
       CODEBUILD_PROJECT_NAME: ${{ vars.PREVIEW_CODEBUILD_PROJECT_NAME }}
       DATABASE_SECRET_ARN: ${{ secrets.PREVIEW_DATABASE_SECRET_ARN }}
+      AUTH_SECRET_ARN: ${{ secrets.PREVIEW_AUTH_SECRET_ARN }}
       DATABASE_HOST: ${{ vars.PREVIEW_DATABASE_HOST }}
       DATABASE_NAME: ${{ vars.PREVIEW_DATABASE_NAME }}
       CLOUDMAP_NAMESPACE_ID: ${{ vars.PREVIEW_CLOUDMAP_NAMESPACE_ID }}
@@ -286,7 +283,7 @@ jobs:
             PRIVATE_SUBNET_IDS PRIVATE_SUBNET_ROUTE_TABLE_IDS
             LAMBDA_SECURITY_GROUP_ID GO_SECURITY_GROUP_ID ECS_CLUSTER_NAME
             ECR_REPOSITORY_NAME CODEBUILD_PROJECT_NAME
-            DATABASE_SECRET_ARN DATABASE_HOST DATABASE_NAME
+            DATABASE_SECRET_ARN AUTH_SECRET_ARN DATABASE_HOST DATABASE_NAME
             CLOUDMAP_NAMESPACE_ID CLOUDMAP_NAMESPACE_NAME
           )
           for name in "${required[@]}"; do
@@ -385,6 +382,7 @@ jobs:
             --context ecrRepositoryName="$ECR_REPOSITORY_NAME" \
             --context goImageTag="$GO_IMAGE_TAG" \
             --context databaseSecretArn="$DATABASE_SECRET_ARN" \
+            --context authSecretArn="$AUTH_SECRET_ARN" \
             --context databaseHost="$DATABASE_HOST" \
             --context databaseName="$DATABASE_NAME" \
             --context cloudMapNamespaceId="$CLOUDMAP_NAMESPACE_ID" \

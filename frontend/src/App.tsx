@@ -5,6 +5,8 @@ import {
   ExternalLink,
   Code2,
   LoaderCircle,
+  LogIn,
+  LogOut,
   Pencil,
   RefreshCw,
   Save,
@@ -19,7 +21,10 @@ import {
   ApiRequestError,
   checkHealth,
   deleteProfile,
+  getSession,
+  login,
   listProfiles,
+  logout,
   saveGithubProfile,
   updateProfileName,
 } from './api'
@@ -40,7 +45,12 @@ function getErrorMessage(error: unknown) {
   return '请求失败，请确认后端服务已经启动。'
 }
 
-function ProfilesPage() {
+type AuthenticatedPageProps = {
+  username: string
+  onLogout: () => Promise<void>
+}
+
+function ProfilesPage({ username, onLogout }: AuthenticatedPageProps) {
   const [profiles, setProfiles] = useState<Profile[]>([])
   const [token, setToken] = useState('')
   const [loading, setLoading] = useState(true)
@@ -162,12 +172,18 @@ function ProfilesPage() {
           <span className="brand-mark"><Code2 size={20} /></span>
           <span>GitHub Profile</span>
         </a>
-        <div
-          className={`api-status ${apiOnline === false ? 'offline' : ''}`}
-          aria-live="polite"
-        >
-          <span className="status-dot" />
-          {apiOnline === null ? '检测接口' : apiOnline ? 'API 正常' : 'API 离线'}
+        <div className="topbar-actions">
+          <div
+            className={`api-status ${apiOnline === false ? 'offline' : ''}`}
+            aria-live="polite"
+          >
+            <span className="status-dot" />
+            {apiOnline === null ? '检测接口' : apiOnline ? 'API 正常' : 'API 离线'}
+          </div>
+          <span className="signed-in-user">{username}</span>
+          <button className="logout-button" type="button" onClick={() => void onLogout()}>
+            <LogOut size={16} /> 退出
+          </button>
         </div>
       </header>
 
@@ -328,14 +344,97 @@ function ProfilesPage() {
   )
 }
 
+type LoginPageProps = {
+  onAuthenticated: (username: string) => void
+}
+
+function LoginPage({ onAuthenticated }: LoginPageProps) {
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  async function handleLogin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setSubmitting(true)
+    setError(null)
+    try {
+      const session = await login(username.trim(), password)
+      if (session.authenticated && session.username) {
+        onAuthenticated(session.username)
+      } else {
+        setError('登录失败，请重试。')
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <main className="login-page">
+      <section className="login-card" aria-labelledby="login-title">
+        <div className="login-mark"><Code2 size={28} /></div>
+        <p className="eyebrow">ADMIN CONSOLE</p>
+        <h1 id="login-title">管理员登录</h1>
+        <p className="login-copy">登录后才能管理 GitHub 用户资料与个人介绍。</p>
+
+        <form className="login-form" onSubmit={handleLogin}>
+          <div className="field">
+            <label htmlFor="admin-username">用户名</label>
+            <input id="admin-username" value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" required />
+          </div>
+          <div className="field">
+            <label htmlFor="admin-password">密码</label>
+            <input id="admin-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required />
+          </div>
+          {error && <div className="login-error" role="alert">{error}</div>}
+          <button className="primary-button login-submit" type="submit" disabled={submitting}>
+            {submitting ? <LoaderCircle className="spin" size={18} /> : <LogIn size={18} />}
+            {submitting ? '正在登录' : '登录'}
+          </button>
+        </form>
+        {import.meta.env.DEV && <p className="local-login-hint">本地学习账号：admin / 123456</p>}
+      </section>
+    </main>
+  )
+}
+
 function App() {
+  const [sessionLoading, setSessionLoading] = useState(true)
+  const [authenticatedUsername, setAuthenticatedUsername] = useState<string | null>(null)
+
+  useEffect(() => {
+    getSession()
+      .then((session) => setAuthenticatedUsername(session.authenticated ? session.username : null))
+      .catch(() => setAuthenticatedUsername(null))
+      .finally(() => setSessionLoading(false))
+  }, [])
+
+  async function handleLogout() {
+    try {
+      await logout()
+    } finally {
+      setAuthenticatedUsername(null)
+    }
+  }
+
+  if (sessionLoading) {
+    return <div className="auth-loading"><LoaderCircle className="spin" size={24} /> 正在检查登录状态...</div>
+  }
+
+  if (!authenticatedUsername) {
+    return <LoginPage onAuthenticated={setAuthenticatedUsername} />
+  }
+
   const introductionMatch = window.location.pathname.match(/^\/profiles\/(\d+)\/introduction\/?$/)
 
   if (introductionMatch) {
     return <IntroductionPage profileId={Number(introductionMatch[1])} />
   }
 
-  return <ProfilesPage />
+  return <ProfilesPage username={authenticatedUsername} onLogout={handleLogout} />
 }
 
 export default App
