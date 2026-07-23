@@ -90,7 +90,8 @@ export class GoCanaryStack extends cdk.Stack {
 
     const taskRole = new iam.Role(this, 'GoCanaryTaskRole', {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
-      description: '只允许 Go Canary Task 读取共享数据库 Secret',
+      // IAM Role description 只允许 AWS 规定的 ASCII 字符，不能写中文。
+      description: 'Allows the Go Canary task to read the shared database secret',
     })
     databaseSecret.grantRead(taskRole)
 
