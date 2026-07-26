@@ -193,13 +193,23 @@ jobs:
           registry="${repository_uri%%/*}"
           image_tag="main-${GITHUB_SHA:0:12}"
 
-          aws ecr get-login-password --region "$AWS_REGION" |
-            docker login --username AWS --password-stdin "$registry"
-          docker build \
-            --platform linux/amd64 \
-            --tag "${repository_uri}:${image_tag}" \
-            ./go-service
-          docker push "${repository_uri}:${image_tag}"
+          existing_image_count="$(aws ecr batch-get-image \
+            --repository-name "$ECR_REPOSITORY_NAME" \
+            --image-ids imageTag="$image_tag" \
+            --query 'length(images)' \
+            --output text)"
+
+          if [[ "$existing_image_count" == "1" ]]; then
+            echo "Reusing existing immutable image ${repository_uri}:${image_tag}"
+          else
+            aws ecr get-login-password --region "$AWS_REGION" |
+              docker login --username AWS --password-stdin "$registry"
+            docker build \
+              --platform linux/amd64 \
+              --tag "${repository_uri}:${image_tag}" \
+              ./go-service
+            docker push "${repository_uri}:${image_tag}"
+          fi
           echo "PREVIEW_MIGRATION_IMAGE_TAG=$image_tag" >> "$GITHUB_ENV"
 
       - name: SAM build
