@@ -15,6 +15,16 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     -ldflags="-s -w" \
     -o /out/go-service \
     ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/go-migrate \
+    ./cmd/migrate
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/go-drop-schema \
+    ./cmd/drop-schema
 
 # 第二阶段：只保留运行程序需要的内容
 FROM alpine:3.22
@@ -27,8 +37,10 @@ RUN apk add --no-cache ca-certificates \
 WORKDIR /app
 
 COPY --from=builder /out/go-service ./go-service
+COPY --from=builder /out/go-migrate ./go-migrate
+COPY --from=builder /out/go-drop-schema ./go-drop-schema
 
-RUN chown app:app ./go-service
+RUN chown app:app ./go-service ./go-migrate ./go-drop-schema
 
 # 不使用 root 用户运行服务
 USER app
@@ -41,5 +53,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -qO- http://127.0.0.1:8080/internal/health >/dev/null || exit 1
 
-# 数据库 migration 已由 CodeBuild 接管，ECS 镜像只运行长期 Go 服务。
-ENTRYPOINT ["./go-service"]
+# ECS Service 默认运行长期服务；PR 工作流可覆盖 command，启动一次性迁移或清理任务。
+CMD ["./go-service"]

@@ -2,7 +2,7 @@ import * as cdk from 'aws-cdk-lib'
 
 import { GoCanaryStack } from '../lib/go-canary-stack.js'
 
-// Go Canary 是正式环境的可选灰度服务，与 PR Preview 的共享 Router/CodeBuild 分开管理。
+// Go Canary 是正式环境的可选灰度服务，与 PR Preview 的共享 Router/迁移任务分开管理。
 export function createGoCanaryStack(
   app: cdk.App,
   env: cdk.Environment,

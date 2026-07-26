@@ -157,11 +157,11 @@ jobs:
           shared=false
           full_deploy=false
 
-          # 共享 Stack 无法被单个 PR Stack 隔离部署，始终用 PR base..head 检查是否触碰这些文件。
+          # 共享 Router/公共 SAM 模板无法被单个 PR Stack 隔离部署，始终检查这些文件。
           shared_files="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
           while IFS= read -r file; do
             case "$file" in
-              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/preview-shared.ts|infra/bin/preview-migrations.ts) shared=true ;;
+              template.yaml|src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/bin/preview-shared.ts) shared=true ;;
             esac
           done <<< "$shared_files"
 
@@ -217,7 +217,7 @@ jobs:
       - name: Reject shared infrastructure changes
         if: steps.changes.outputs.shared == 'true'
         run: |
-          echo "共享 Router/CodeBuild 基础设施不能由单个 PR Stack 自动部署。请先审核，合并后再手动更新 shared/migrations Stack。" >&2
+          echo "共享 Router/公共 SAM 模板不能由单个 PR Stack 自动部署。请先审核并合并；公共资源由 main SAM 工作流部署，Router 仍由管理员用 CDK 更新。" >&2
           exit 1
 
       - name: Write deployment plan
@@ -261,7 +261,6 @@ jobs:
       GO_SECURITY_GROUP_ID: ${{ vars.PREVIEW_GO_SECURITY_GROUP_ID }}
       ECS_CLUSTER_NAME: ${{ vars.PREVIEW_ECS_CLUSTER_NAME }}
       ECR_REPOSITORY_NAME: ${{ vars.PREVIEW_ECR_REPOSITORY_NAME }}
-      CODEBUILD_PROJECT_NAME: ${{ vars.PREVIEW_CODEBUILD_PROJECT_NAME }}
       DATABASE_SECRET_ARN: ${{ secrets.PREVIEW_DATABASE_SECRET_ARN }}
       AUTH_SECRET_ARN: ${{ secrets.PREVIEW_AUTH_SECRET_ARN }}
       DATABASE_HOST: ${{ vars.PREVIEW_DATABASE_HOST }}
@@ -282,7 +281,7 @@ jobs:
             AWS_REGION PREVIEW_AWS_ROLE_ARN VPC_ID AVAILABILITY_ZONES
             PRIVATE_SUBNET_IDS PRIVATE_SUBNET_ROUTE_TABLE_IDS
             LAMBDA_SECURITY_GROUP_ID GO_SECURITY_GROUP_ID ECS_CLUSTER_NAME
-            ECR_REPOSITORY_NAME CODEBUILD_PROJECT_NAME
+            ECR_REPOSITORY_NAME
             DATABASE_SECRET_ARN AUTH_SECRET_ARN DATABASE_HOST DATABASE_NAME
             CLOUDMAP_NAMESPACE_ID CLOUDMAP_NAMESPACE_NAME
           )
@@ -354,13 +353,51 @@ jobs:
 
           echo "GO_IMAGE_TAG=$image_tag" >> "$GITHUB_ENV"
 
-      - name: Run database migrations with CodeBuild
+      - name: Deploy temporary ECS migration runner
+        if: needs.prepare.outputs.database == 'true'
+        working-directory: infra
+        env:
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          npx cdk deploy "HonoSamPreviewMigrationPr${PR_NUMBER}" \
+            --require-approval never \
+            --context mode=pr-migration \
+            --context pullRequestNumber="$PR_NUMBER" \
+            --context ecrRepositoryName="$ECR_REPOSITORY_NAME" \
+            --context goImageTag="$GO_IMAGE_TAG" \
+            --context databaseSecretArn="$DATABASE_SECRET_ARN" \
+            --context databaseHost="$DATABASE_HOST" \
+            --context databaseName="$DATABASE_NAME"
+
+          task_definition_arn="$(aws cloudformation describe-stacks \
+            --stack-name "hono-sam-pr-${PR_NUMBER}-migration" \
+            --query "Stacks[0].Outputs[?OutputKey=='MigrationTaskDefinitionArn'].OutputValue | [0]" \
+            --output text)"
+          if [[ -z "$task_definition_arn" || "$task_definition_arn" == "None" ]]; then
+            echo "临时 migration Stack 没有输出 TaskDefinition ARN" >&2
+            exit 1
+          fi
+          echo "MIGRATION_TASK_DEFINITION_ARN=$task_definition_arn" >> "$GITHUB_ENV"
+
+      - name: Run database migrations with ECS Fargate
         if: needs.prepare.outputs.database == 'true'
         shell: bash
         env:
           PREVIEW_OPERATION: migrate
-          SOURCE_SHA: ${{ needs.prepare.outputs.head_sha }}
-        run: bash .trusted-preview/.github/scripts/run-preview-codebuild.sh
+        run: bash .trusted-preview/.github/scripts/run-preview-ecs-task.sh
+
+      - name: Delete temporary ECS migration runner Stack
+        if: always() && needs.prepare.outputs.database == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stack_name="hono-sam-pr-${PR_NUMBER}-migration"
+          if aws cloudformation describe-stacks --stack-name "$stack_name" >/dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$stack_name"
+            aws cloudformation wait stack-delete-complete --stack-name "$stack_name"
+          else
+            echo "临时 migration Stack 不存在，跳过删除。"
+          fi
 
       - name: Deploy PR CDK Stack
         working-directory: infra

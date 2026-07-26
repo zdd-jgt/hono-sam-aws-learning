@@ -8,7 +8,7 @@ import (
 )
 
 // OpenPool 创建统一的 PostgreSQL 连接池。
-// Server 和 CodeBuild 迁移命令必须走同一段连接配置，避免两边使用了不同 Schema。
+// Server 和 ECS 迁移命令必须走同一段连接配置，避免两边使用了不同 Schema。
 func OpenPool(
 	ctx context.Context,
 	databaseURL string,

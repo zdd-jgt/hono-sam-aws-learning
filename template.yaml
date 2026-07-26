@@ -3,7 +3,7 @@ Transform: AWS::Serverless-2016-10-31
 Description: Hono public API that calls the private Go data service through Cloud Map
 
 # 网络、RDS、ECS、Cloud Map 和安全组已经手动创建。
-# 这个 SAM 模板管理 Hono API、异步消息链路，以及可选的巡检和灰度资源；
+# 这个 SAM 模板管理 Hono API、共享的 PR 清理任务、异步消息链路，以及可选的巡检和灰度资源；
 # 网络、数据库、ECS 与 Cloud Map 等共享基础设施不在这里重复创建。
 
 Globals:
@@ -55,6 +55,28 @@ Parameters:
     Type: String
     Description: Secrets Manager 中管理员登录凭据的 ARN，JSON 必须包含 username、password、sessionSecret
 
+  DatabaseSecretArn:
+    Type: String
+    Description: 仅供共享 ECS Schema 清理任务读取的数据库 Secret ARN；Hono Lambda 不读取数据库
+
+  DatabaseHost:
+    Type: String
+    Description: 仅供共享 ECS Schema 清理任务连接 RDS 的私有地址
+
+  DatabaseName:
+    Type: String
+    Default: hono_sam_learning
+    Description: 共享 RDS 中的数据库名称
+
+  PreviewMigrationEcrRepositoryName:
+    Type: String
+    Default: hono-sam-go-service
+    Description: 存放可信 main 分支 Go 迁移镜像的 ECR 仓库名称
+
+  PreviewMigrationImageTag:
+    Type: String
+    Description: 共享 Schema 清理任务使用的可信 main 分支 Go 镜像标签
+
   EnableSyntheticsCanary:
     Type: String
     Default: 'false'
@@ -93,6 +115,105 @@ Conditions:
     - !Equals [!Ref EnableCanaryDeployment, 'true']
 
 Resources:
+  PreviewMigrationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/hono-sam-preview/migrations
+      RetentionInDays: 7
+
+  PreviewMigrationTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Read the database secret for trusted PR schema cleanup
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadPreviewDatabaseSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Ref DatabaseSecretArn
+
+  PreviewMigrationExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Pull the trusted migration image and write ECS task logs
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PullPreviewMigrationImage
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${PreviewMigrationEcrRepositoryName}'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt PreviewMigrationLogGroup.Arn
+
+  PreviewMigrationTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: hono-sam-preview-migration-cleanup
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      TaskRoleArn: !GetAtt PreviewMigrationTaskRole.Arn
+      ExecutionRoleArn: !GetAtt PreviewMigrationExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: migration
+          Essential: true
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/${PreviewMigrationEcrRepositoryName}:${PreviewMigrationImageTag}'
+          Command:
+            - ./go-drop-schema
+          Environment:
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: DATABASE_SECRET_ARN
+              Value: !Ref DatabaseSecretArn
+            - Name: DB_HOST
+              Value: !Ref DatabaseHost
+            - Name: DB_NAME
+              Value: !Ref DatabaseName
+            - Name: DB_SSL
+              Value: 'true'
+            - Name: GO_DB_MAX_CONNECTIONS
+              Value: '2'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref PreviewMigrationLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: migration
+
   PublicHttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
@@ -457,6 +578,10 @@ Outputs:
   LambdaFunctionName:
     Description: Hono Lambda 函数名称
     Value: !Ref HonoApiFunction
+
+  PreviewMigrationTaskDefinitionArn:
+    Description: PR 关闭后由可信清理工作流运行的共享 ECS TaskDefinition ARN
+    Value: !Ref PreviewMigrationTaskDefinition
 
   ProfileEventsTopicArn:
     Condition: CreateProfileEventsMessaging

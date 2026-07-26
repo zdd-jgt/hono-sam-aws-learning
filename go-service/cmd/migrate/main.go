@@ -11,7 +11,7 @@ import (
 	"github.com/zdd-jgt/hono-sam-aws-learning/go-service/internal/database"
 )
 
-// migrate 是给 CodeBuild 使用的一次性命令：执行成功后进程立即退出。
+// migrate 是给 ECS Fargate 一次性迁移任务使用的命令：执行成功后进程立即退出。
 // 示例：DB_SCHEMA=feature_20260711_pr_101 go run ./cmd/migrate
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
