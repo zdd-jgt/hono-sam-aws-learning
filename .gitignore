@@ -1,7 +1,6 @@
 # Node.js 依赖与构建产物
 node_modules/
 dist/
-server
 # 本地环境变量；示例文件可以提交
 .env
 .env.*
