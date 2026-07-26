@@ -43,6 +43,17 @@
       "Resource": "*"
     },
     {
+      "Sid": "ReadOnlySamManagedSourceStack",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:DescribeStackResource",
+        "cloudformation:DescribeStackResources",
+        "cloudformation:DescribeStacks",
+        "cloudformation:ListStackResources"
+      ],
+      "Resource": "arn:aws:cloudformation:<AWS_REGION>:<AWS_ACCOUNT_ID>:stack/aws-sam-cli-managed-default/*"
+    },
+    {
       "Sid": "UseOnlySamManagedSourceBucket",
       "Effect": "Allow",
       "Action": [

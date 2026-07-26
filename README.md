@@ -308,10 +308,21 @@ sam deploy --config-file samconfig.local.toml
 - CloudFormation Execution Role 负责创建模板声明的 Lambda、API Gateway、
   ECS TaskDefinition 和可选资源。
 
-对应最小权限模板为
-`infra/iam/formal-deployment-policy.template.json` 和
-`infra/iam/formal-cloudformation-execution-policy.template.json`。替换账号、区域及
-SAM Bucket 后分别附加，不要扩大到所有 Stack、Bucket、ECR 仓库或 IAM Role。
+对应的正式环境 IAM 模板为：
+
+- `infra/iam/formal-trust-policy.template.json`：附加到
+  `hono-sam-github-formal-role` 的 Trust Policy，只允许仓库所有者从 `main`
+  上的 `deploy.yml` 使用 GitHub OIDC；
+- `infra/iam/formal-deployment-policy.template.json`：附加到
+  `hono-sam-github-formal-role`，允许读取现有 SAM Managed Stack、使用固定
+  SAM Bucket、推送或复用 ECR 镜像，并操作固定正式 Stack；
+- `infra/iam/formal-cloudformation-execution-policy.template.json`：附加到
+  `hono-sam-formal-cloudformation-role`，包含展开
+  `AWS::Serverless-2016-10-31` 所需的 Transform 权限，以及创建模板资源的权限。
+
+替换模板中的账号、区域、SAM Bucket 和 GitHub 不可变 ID 后，再分别更新 AWS
+角色。仓库中的模板不会自动同步到 IAM；控制台手动补充权限时，必须同时回写模板。
+不要把权限扩大到所有 Stack、Bucket、ECR 仓库或 IAM Role。
 
 Synthetics 产物 Bucket 为避免删除非空 Bucket 导致 Stack 删除失败而保留策略。
 删除模板 Stack 后，如不再需要巡检产物，请先确认保留期限，再手动清空并删除
