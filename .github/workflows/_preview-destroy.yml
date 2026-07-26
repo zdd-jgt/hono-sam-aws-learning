@@ -93,11 +93,14 @@ jobs:
     env:
       AWS_REGION: ${{ vars.PREVIEW_AWS_REGION }}
       PREVIEW_AWS_ROLE_ARN: ${{ secrets.PREVIEW_AWS_ROLE_ARN }}
-      CODEBUILD_PROJECT_NAME: ${{ vars.PREVIEW_CODEBUILD_PROJECT_NAME }}
+      ECS_CLUSTER_NAME: ${{ vars.PREVIEW_ECS_CLUSTER_NAME }}
+      PRIVATE_SUBNET_IDS: ${{ vars.PREVIEW_PRIVATE_SUBNET_IDS }}
+      GO_SECURITY_GROUP_ID: ${{ vars.PREVIEW_GO_SECURITY_GROUP_ID }}
       ECR_REPOSITORY_NAME: ${{ vars.PREVIEW_ECR_REPOSITORY_NAME }}
+      PUBLIC_SAM_STACK_NAME: hono-sam-github-crud
       STACK_NAME: hono-sam-pr-${{ inputs.pr_number }}
+      MIGRATION_STACK_NAME: hono-sam-pr-${{ inputs.pr_number }}-migration
       DB_SCHEMA: ${{ needs.prepare.outputs.db_schema }}
-      SOURCE_SHA: ${{ needs.prepare.outputs.cleanup_sha }}
       PR_NUMBER: ${{ inputs.pr_number }}
     steps:
       - name: Validate AWS cleanup configuration
@@ -105,8 +108,9 @@ jobs:
         run: |
           set -euo pipefail
           required=(
-            AWS_REGION PREVIEW_AWS_ROLE_ARN CODEBUILD_PROJECT_NAME
-            ECR_REPOSITORY_NAME SOURCE_SHA
+            AWS_REGION PREVIEW_AWS_ROLE_ARN ECS_CLUSTER_NAME
+            PRIVATE_SUBNET_IDS GO_SECURITY_GROUP_ID ECR_REPOSITORY_NAME
+            PUBLIC_SAM_STACK_NAME
           )
           for name in "${required[@]}"; do
             if [[ -z "${!name:-}" ]]; then
@@ -127,13 +131,40 @@ jobs:
           role-to-assume: ${{ secrets.PREVIEW_AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Drop isolated database schema with CodeBuild
+      - name: Read shared cleanup TaskDefinition from the public SAM Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          task_definition_arn="$(aws cloudformation describe-stacks \
+            --stack-name "$PUBLIC_SAM_STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='PreviewMigrationTaskDefinitionArn'].OutputValue | [0]" \
+            --output text)"
+          if [[ -z "$task_definition_arn" || "$task_definition_arn" == "None" ]]; then
+            echo "公共 SAM Stack 缺少 PreviewMigrationTaskDefinitionArn，请先部署正式环境。" >&2
+            exit 1
+          fi
+          echo "MIGRATION_TASK_DEFINITION_ARN=$task_definition_arn" >> "$GITHUB_ENV"
+
+      - name: Drop isolated database schema with ECS Fargate
         shell: bash
         env:
           PREVIEW_OPERATION: drop-schema
-        run: bash .github/scripts/run-preview-codebuild.sh
+        run: bash .github/scripts/run-preview-ecs-task.sh
+
+      - name: Delete leftover temporary migration Stack
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if aws cloudformation describe-stacks --stack-name "$MIGRATION_STACK_NAME" >/dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$MIGRATION_STACK_NAME"
+            aws cloudformation wait stack-delete-complete --stack-name "$MIGRATION_STACK_NAME"
+          else
+            echo "临时 migration Stack 不存在，跳过删除。"
+          fi
 
       - name: Detect PR Stack
+        if: always()
         id: stack
         shell: bash
         run: |
@@ -147,12 +178,13 @@ jobs:
           echo "exists=true" >> "$GITHUB_OUTPUT"
 
       - name: Delete CloudFormation Stack
-        if: steps.stack.outputs.exists == 'true'
+        if: always() && steps.stack.outputs.exists == 'true'
         run: |
           aws cloudformation delete-stack --stack-name "$STACK_NAME"
           aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
 
       - name: Delete this PR's ECR images
+        if: always()
         shell: bash
         run: |
           set -euo pipefail

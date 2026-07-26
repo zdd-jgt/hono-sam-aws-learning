@@ -13,7 +13,7 @@ import (
 	"github.com/zdd-jgt/hono-sam-aws-learning/go-service/internal/database"
 )
 
-// drop-schema 只供 PR 关闭后的 CodeBuild 一次性清理任务使用。
+// drop-schema 只供 PR 关闭后的可信 ECS Fargate 一次性清理任务使用。
 // 必须显式传入与 DB_SCHEMA 完全相同的 ALLOW_DROP_SCHEMA，避免误删正式 Schema。
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

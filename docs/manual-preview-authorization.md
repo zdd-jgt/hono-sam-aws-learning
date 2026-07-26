@@ -55,7 +55,6 @@ PREVIEW_LAMBDA_SECURITY_GROUP_ID
 PREVIEW_GO_SECURITY_GROUP_ID
 PREVIEW_ECS_CLUSTER_NAME
 PREVIEW_ECR_REPOSITORY_NAME
-PREVIEW_CODEBUILD_PROJECT_NAME=hono-sam-preview-database
 PREVIEW_DATABASE_HOST
 PREVIEW_DATABASE_NAME
 PREVIEW_CLOUDMAP_NAMESPACE_ID
@@ -85,69 +84,67 @@ repository_owner_id
 填入 `infra/iam/preview-trust-policy.template.json`，再由用户在 AWS 控制台更新
 预览部署角色的 Trust Policy。
 
-## CodeBuild 的两个 IAM Role
+## ECS migration 的三个 IAM Role
 
-这里有两个不同角色，不要混在一起：
+这里有三个不同角色，不要混在一起：
 
-1. GitHub OIDC 部署角色：GitHub Actions 临时扮演，只负责启动、查询和在超时/取消时停止固定的
-   CodeBuild 项目。
-2. CodeBuild Service Role：由 `HonoSamPreviewMigrations` CDK Stack 创建，构建
-   期间读取数据库 Secret、创建 VPC ENI 和写 CloudWatch Logs。
+1. GitHub OIDC 部署角色：GitHub Actions 临时扮演，负责 CDK 部署、ECR 和受限
+   `ecs:RunTask`。
+2. migration Task Role：由 CDK 创建，容器运行时只读取数据库 Secret。
+3. migration Execution Role：由 CDK 创建，供 ECS 拉取 ECR 镜像并写日志。
 
 给 GitHub OIDC 部署角色增加
 `infra/iam/preview-deployment-policy.template.json` 中的完整权限。替换账号和区域后，
 它只允许：
 
 ```txt
-启动、查询和停止固定的 CodeBuild 项目
+在 hono-sam-cluster 中运行、查询和停止命名受限的 migration 任务
+只向 ECS 传递命名受限的 migration Task/Execution Role
 向 hono-sam-go-service 推送镜像并删除 PR 镜像
 查询和删除 hono-sam-pr-* CloudFormation Stack
 读取固定的 CDK Bootstrap 版本参数
 扮演本账号、当前区域的固定 CDK Bootstrap Roles
 ```
 
-资源必须固定为：
+`iam:PassRole` 仍然必须存在，但资源只能匹配公共 SAM 创建的
+`hono-sam-github-crud-PreviewMigration*` 角色和
+`hono-sam-pr-*-migration-*` 临时角色，并用
+`iam:PassedToService=ecs-tasks.amazonaws.com` 限制接收方。不要扩大为 `role/*`。
 
-```txt
-arn:aws:codebuild:<region>:<account>:project/hono-sam-preview-database
-```
+## 用公共 SAM 部署共享可信清理任务
 
-不要给这个角色 `codebuild:UpdateProject` 或 `iam:PassRole`，否则工作流可以改写
-CodeBuild 的固定 BuildSpec 或替换 Service Role。模板还把本次构建允许覆盖的环境变量
-限制为 `PREVIEW_OPERATION`、`SOURCE_SHA` 和 `DB_SCHEMA`，不能覆盖数据库 Secret、
-Host、代码仓库地址。显式 `Deny` 还禁止通过 `StartBuild` 临时覆盖 BuildSpec、Build
-Image、计算规格、特权模式或 Service Role。
+正式工作流 `Deploy Hono SAM API` 会构建包含 `go-drop-schema` 的可信 `main`
+Go 镜像、推送到 ECR，再通过 `samconfig.toml` 部署 `template.yaml`。SAM Stack
+会创建：
 
-`infra/iam/preview-codebuild-invoke-policy.template.json` 是只测试 CodeBuild 调用时使用
-的子集；正常 PR 自动部署应只附加上面的完整 deployment policy，避免重复配置。
+- 共享 Schema 清理 Task Definition；
+- 最小权限 Task Role 和 Execution Role；
+- 保留 7 天的 CloudWatch 日志组。
 
-## 一次性部署共享 CodeBuild 项目
+PR 关闭时，可信清理工作流从 `hono-sam-github-crud` Stack 输出
+`PreviewMigrationTaskDefinitionArn` 自动读取 ARN，不再维护手工 GitHub Variable。
+PR 打开时仍由 CDK 使用当前 PR 镜像创建临时 Task Definition，迁移完成后删除。
 
-先准备数据库安全组 ID，然后按 `infra/README.md` 的 `mode=migrations` 命令手动部署
-`HonoSamPreviewMigrations`。这一步会：
+### 旧共享 CDK Stack 的处理
 
-- 创建 `hono-sam-preview-database` CodeBuild 项目；
-- 创建 CodeBuild Service Role；
-- 创建无入站规则的 CodeBuild 安全组；
-- 给数据库安全组增加来源为 CodeBuild 安全组的 PostgreSQL 5432 入站规则；
-- 创建保留 7 天的 CodeBuild 日志组。
-
-CodeBuild 在私有子网中运行，因此这些子网必须通过 NAT 访问 GitHub、Go Module 和
-Secrets Manager。部署完成后，把 Stack 输出的 `CodeBuildProjectName` 写入 GitHub
-Environment Variable `PREVIEW_CODEBUILD_PROJECT_NAME`。
+旧的 `hono-sam-preview-migrations` CDK Stack 不会被 SAM 自动删除。先部署并验证
+公共 SAM TaskDefinition，再单独确认是否删除旧 Stack。删除是外部资源变更，必须再次
+确认；不要手工删除任何 RDS Schema。
 
 ## 自动生命周期
 
 ```txt
 同仓可信 PR 打开或更新
   -> CI
-  -> CodeBuild 在私有子网执行 migration
+  -> CDK 创建临时 migration Task Definition
+  -> ECS Fargate 在私有子网执行 migration
+  -> 删除临时 migration Stack
   -> 自动部署变化的前端/后端
   -> 健康检查
   -> 更新 PR 预览评论和已部署 SHA
 
 PR 合并或关闭
-  -> CodeBuild 使用 main 的可信 Commit 删除独立数据库 Schema
+  -> ECS Fargate 使用 main 可信镜像删除独立数据库 Schema
   -> 删除 PR CloudFormation Stack
   -> 删除 PR ECR 镜像
   -> 删除 PR Cloudflare Pages 项目

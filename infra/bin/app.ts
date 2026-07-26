@@ -2,7 +2,7 @@
 import * as cdk from 'aws-cdk-lib'
 
 import { createGoCanaryStack } from './go-canary.js'
-import { createPreviewMigrationsStack } from './preview-migrations.js'
+import { createPreviewPrMigrationStack } from './preview-pr-migration.js'
 import { createPreviewPrStack } from './preview-pr.js'
 import { createPreviewSharedStack } from './preview-shared.js'
 
@@ -29,12 +29,12 @@ export function listContext(name: string): string[] {
 // 这里只负责选择入口；各类 Stack 的配置放在独立文件中，方便 PR 流程准确判断影响范围。
 if (mode === 'shared') {
   createPreviewSharedStack(app, env)
-} else if (mode === 'migrations') {
-  createPreviewMigrationsStack(app, env, requiredContext, listContext)
+} else if (mode === 'pr-migration') {
+  createPreviewPrMigrationStack(app, env, requiredContext)
 } else if (mode === 'pr') {
   createPreviewPrStack(app, env, requiredContext, listContext)
 } else if (mode === 'go-canary') {
   createGoCanaryStack(app, env, requiredContext, listContext)
 } else {
-  throw new Error('CDK context mode must be shared, migrations, pr or go-canary')
+  throw new Error('CDK context mode must be shared, pr-migration, pr or go-canary')
 }

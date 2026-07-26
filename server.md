@@ -13,13 +13,13 @@ Cloudflare Pages
                   -> RDS PostgreSQL
                   -> Secrets Manager
 GitHub Actions
-  -> CodeBuild（私有子网）
+  -> ECS Fargate 一次性迁移任务（私有子网）
       -> RDS PostgreSQL migration
       -> Secrets Manager
 ```
 
 当前不使用 ALB。Go 的 8080 端口只允许 Lambda Security Group 访问；RDS 的 5432
-端口只允许 Go Security Group 和 CodeBuild Security Group 访问。
+端口只允许 Go Security Group 访问。迁移任务运行时复用 Go Security Group。
 
 ## `template.yaml` 管理的资源
 
@@ -45,15 +45,18 @@ GitHub Actions
 
 这些资源不会随 `sam delete` 自动删除，停止学习或销毁环境时必须单独检查。
 
-## CDK 管理的共享预览资源
+## 公共 SAM 和 CDK 的共享资源边界
 
-- Preview Router HTTP API 和 Lambda
-- `hono-sam-preview-database` CodeBuild 项目
-- CodeBuild Service Role、Security Group 和日志组
-- 数据库安全组中来源为 CodeBuild Security Group 的 5432 入站规则
+- CDK `mode=shared`：Preview Router HTTP API 和 Lambda。
+- 公共 SAM `template.yaml`：正式 Hono API，以及共享 Schema 清理 Task Definition、
+  migration Task Role、Execution Role 和日志组。
 
-共享 CodeBuild Stack 名为 `hono-sam-preview-migrations`。删除它会移除 CodeBuild
-资源和对应的数据库入站规则，但不会删除 RDS 或任何 PR Schema。
+公共 SAM Stack 名为 `hono-sam-github-crud`。删除它会同时影响正式 API 和共享
+清理 TaskDefinition，不能把它当作单个 PR 资源删除。
+
+PR 有数据库 migration 时，工作流还会短暂创建
+`hono-sam-pr-<PR号>-migration` Stack，在已有 ECS Cluster 和私有子网中运行一次
+Fargate Task，任务结束后立即删除这个临时 Stack。
 
 ## 降低费用与回滚
 
@@ -66,6 +69,6 @@ GitHub Actions
 
 回滚方式是执行 cdk destroy HonoSamPreviewRouter 删除整组资源。
 
-GitHub Actions 根据分支名生成预览环境；CDK 创建每个 PR 的 AWS 后端；CodeBuild
-在 VPC 中执行独立 Schema migration；Cloudflare 部署分支前端；API Gateway HTTP
-API 根据 `X-Junigo-Deployment` Header 分发到对应 PR 后端。
+GitHub Actions 根据分支名生成预览环境；CDK 创建每个 PR 的 AWS 后端；ECS
+Fargate 一次性任务在 VPC 中执行独立 Schema migration；Cloudflare 部署分支前端；
+API Gateway HTTP API 根据 `X-Junigo-Deployment` Header 分发到对应 PR 后端。

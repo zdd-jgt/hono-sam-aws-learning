@@ -205,7 +205,7 @@ npm install
 npm run db:migrate
 ```
 
-云上由 VPC 内的 CodeBuild 执行 migration；本地开发先运行同一个 Go migration
+云上由 VPC 内的 ECS Fargate 一次性任务执行 migration；本地开发先运行同一个 Go migration
 命令，确保数据库结构已经准备好。
 
 ### 5. 启动 Go 数据服务
@@ -277,20 +277,41 @@ sam deploy --config-file samconfig.local.toml
 正式环境 GitHub Actions 工作流当前未绑定 GitHub Environment，需要在仓库级
 `Settings -> Secrets and variables -> Actions` 中配置：
 
-- Secret：`AWS_ROLE_ARN`、`AUTH_SECRET_ARN`
-- Variable：`AWS_REGION`、`PRIVATE_SUBNET_IDS`、`LAMBDA_SECURITY_GROUP_ID`
-- Variable：`GO_SERVICE_BASE_URL`、`FRONTEND_ALLOWED_ORIGIN`
+- Secret：`AWS_ROLE_ARN`、`AUTH_SECRET_ARN`、`DATABASE_SECRET_ARN`
+- Variable：`PRIVATE_SUBNET_IDS`、`LAMBDA_SECURITY_GROUP_ID`
+- Variable：`GO_SERVICE_BASE_URL`、`FRONTEND_ALLOWED_ORIGIN`、`DATABASE_HOST`
+- Variable：`CLOUDFORMATION_EXECUTION_ROLE_ARN`
+- 可选 Variable：`DATABASE_NAME`、`ECR_REPOSITORY_NAME`（都有仓库默认值）
 - 可选 Variable：`GO_CANARY_SERVICE_BASE_URL`（Canary ECS 创建后才配置）
+- 可选 Variable：`ENABLE_SYNTHETICS_CANARY`、`SYNTHETICS_SCHEDULE_EXPRESSION`
+- 可选 Variable：`ENABLE_CANARY_DEPLOYMENT`、`ENABLE_PROFILE_EVENTS_MESSAGING`
+- 可选 Variable：`ENABLE_API_ALARMS`、`GO_CANARY_PERCENT`
 
-Synthetics、消息链路、API 告警和灰度开关都在手动运行
-`Deploy Hono SAM API` 时选择，默认关闭。
+合并到 `main` 后，`Deploy Hono SAM API` 会按 `samconfig.toml` 自动部署公共
+资源。未配置上述可选 Variable 时，Synthetics、消息链路、API 告警和灰度开关全部
+保持关闭；自动部署会沿用 Variable 中保存的期望状态，避免误删已开启资源。需要临时
+覆盖这些可能产生费用的功能时，也可以从 Actions 手动运行工作流并选择对应输入。
 其中 `enable_canary_deployment` 控制 Hono Lambda 版本灰度，
 `go_canary_percent` 控制 Hono 对 Go stable/canary 的应用层分流，两者不是
 同一个开关。Go 灰度首次部署必须保持 `0`，详见
 `docs/feature-go-canary.md`。
 工作流会在构建前检查必需配置，缺失时立即停止，不会带着空参数部署。
+它还会构建可信 `main-<SHA>` Go 镜像、推送到 ECR，并由公共 SAM Stack 创建
+关闭 PR 时使用的共享 Schema 清理 TaskDefinition。
 `preview` Environment 中的 `PREVIEW_*` 配置只供 PR 临时环境工作流使用，不能
 替代这里的正式环境配置。
+
+正式部署使用两个职责分离的角色：
+
+- GitHub OIDC Role 只允许操作固定 SAM Stack、SAM 产物 Bucket、Go ECR 仓库，
+  并且只能把固定执行 Role 传给 CloudFormation；
+- CloudFormation Execution Role 负责创建模板声明的 Lambda、API Gateway、
+  ECS TaskDefinition 和可选资源。
+
+对应最小权限模板为
+`infra/iam/formal-deployment-policy.template.json` 和
+`infra/iam/formal-cloudformation-execution-policy.template.json`。替换账号、区域及
+SAM Bucket 后分别附加，不要扩大到所有 Stack、Bucket、ECR 仓库或 IAM Role。
 
 Synthetics 产物 Bucket 为避免删除非空 Bucket 导致 Stack 删除失败而保留策略。
 删除模板 Stack 后，如不再需要巡检产物，请先确认保留期限，再手动清空并删除
@@ -315,13 +336,14 @@ sam build
 
 - API Gateway HTTP API
 - Hono Lambda 与 SQS Worker Lambda
+- 共享 PR Schema 清理 ECS TaskDefinition、最小权限角色和日志组
 - SNS、SQS 和死信队列
 - 可选的 CloudWatch Synthetics、S3 产物 Bucket 与失败告警
 - 可选的 Lambda CodeDeploy 灰度发布和回滚告警
 
-VPC、子网、NAT Gateway、安全组、RDS、Secrets Manager、ECR、ECS 和 Cloud Map
-当前是手工创建的共享基础设施。PR migration 使用单独部署一次的共享 CodeBuild
-项目，详细清理边界见 `server.md`。
+VPC、子网、NAT Gateway、安全组、RDS、Secrets Manager、ECR、ECS Cluster/Service
+和 Cloud Map 当前是手工创建的共享基础设施。PR migration 使用当前 PR Go 镜像启动 ECS
+Fargate 一次性任务；关闭 PR 时使用共享的可信清理 Task Definition。
 
 目标云上架构：
 
@@ -337,7 +359,7 @@ Browser
           -> Secrets Manager for DB credentials
 
 GitHub Actions
-  -> CodeBuild in private subnets
+  -> ECS Fargate one-off migration task in private subnets
       -> Secrets Manager for DB credentials
       -> run Go migration against RDS before ECS deployment
 ```
@@ -356,7 +378,7 @@ PR 临时环境的目标架构、按目录构建规则和自动销毁边界见 `
 - **Lambda**：按请求次数和执行时间计费
 - **ECS Fargate**：运行中的 Go Task 按 CPU 和内存计费
 - **Go Canary Fargate**：灰度期间额外的 Canary Task 会增加一份运行成本
-- **CodeBuild**：执行 PR migration 和 Schema 清理时按构建时长计费
+- **ECS Fargate 一次性任务**：执行 PR migration 和 Schema 清理时按实际 CPU/内存运行时长计费
 - **CloudWatch Logs**：按日志写入和存储计费
 - **SNS / SQS**：异步 Profile 事件按请求量计费
 - **CloudWatch Synthetics / S3**：启用巡检后按运行次数和产物存储计费

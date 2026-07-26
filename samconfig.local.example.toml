@@ -9,7 +9,7 @@ s3_prefix = "hono-sam-github-crud"
 confirm_changeset = true
 capabilities = "CAPABILITY_IAM"
 image_repositories = []
-parameter_overrides = "PrivateSubnetIds=\"subnet-xxxxxxxxxxxxxxxxx,subnet-yyyyyyyyyyyyyyyyy\" LambdaSecurityGroupId=\"sg-xxxxxxxxxxxxxxxxx\" GoServiceBaseUrl=\"http://go.hono-sam.internal:8080\" GoCanaryServiceBaseUrl=\"\" GoCanaryPercent=\"0\" GoServiceTimeoutMs=\"5000\" FrontendAllowedOrigin=\"https://your-project.pages.dev\" AuthSecretArn=\"arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:hono-sam-admin-AbCd12\" EnableSyntheticsCanary=\"false\" SyntheticsScheduleExpression=\"rate(15 minutes)\" EnableCanaryDeployment=\"false\" EnableProfileEventsMessaging=\"false\" EnableApiAlarms=\"false\""
+parameter_overrides = "PrivateSubnetIds=\"subnet-xxxxxxxxxxxxxxxxx,subnet-yyyyyyyyyyyyyyyyy\" LambdaSecurityGroupId=\"sg-xxxxxxxxxxxxxxxxx\" GoServiceBaseUrl=\"http://go.hono-sam.internal:8080\" GoCanaryServiceBaseUrl=\"\" GoCanaryPercent=\"0\" GoServiceTimeoutMs=\"5000\" FrontendAllowedOrigin=\"https://your-project.pages.dev\" AuthSecretArn=\"arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:hono-sam-admin-AbCd12\" DatabaseSecretArn=\"arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:hono-sam-database-AbCd12\" DatabaseHost=\"example.rds.amazonaws.com\" DatabaseName=\"hono_sam_learning\" PreviewMigrationEcrRepositoryName=\"hono-sam-go-service\" PreviewMigrationImageTag=\"main-trusted-sha\" EnableSyntheticsCanary=\"false\" SyntheticsScheduleExpression=\"rate(15 minutes)\" EnableCanaryDeployment=\"false\" EnableProfileEventsMessaging=\"false\" EnableApiAlarms=\"false\""
 
 [default.global.parameters]
 region = "ap-northeast-1"

@@ -56,9 +56,9 @@ PostgreSQL advisory lock 防止多个任务同时迁移，并将已执行版本�
 `_go_schema_migrations`。新增结构变更时创建新的 SQL 文件，不要修改已经部署过的
 migration。
 
-云上由 VPC 内的共享 CodeBuild 项目运行 `go run ./cmd/migrate`，完成后才更新 ECS
-Service。ECS 中长期运行的 Go 服务不再负责修改数据库结构。PR 关闭时 CodeBuild
-运行 `go run ./cmd/drop-schema` 删除该 PR 的独立 Schema。
+云上由 VPC 内的 ECS Fargate 一次性任务运行镜像中的 `go-migrate`，完成后才更新
+ECS Service。长期运行的 Go 服务不负责修改数据库结构。PR 关闭时，可信的共享
+Task Definition 运行镜像中的 `go-drop-schema` 删除该 PR 的独立 Schema。
 
 ## AWS 数据库配置
 
@@ -78,10 +78,10 @@ GO_DB_MAX_CONNECTIONS=10
 
 `DB_NAME` 必须由 Secret 的 `dbname`/`database` 字段或环境变量明确提供，避免不同
 环境误连到同一个数据库。`DB_SCHEMA` 默认是 `public`；PR 环境使用分支名转换后的
-独立名称。长期 Go 服务通过 ECS Task Role、migration 通过 CodeBuild Service Role
+独立名称。长期 Go 服务和一次性迁移任务都通过各自 ECS Task Role
 调用 Secrets Manager，不在代码或日志中保存数据库密码。GitHub Token 只由 Hono
 使用，不会发送到 Go。
 
 ECS、Cloud Map、RDS 和主要安全组目前是手工创建的共享基础设施，不由
-`template.yaml` 管理；PR migration 的 CodeBuild、Service Role 和专用安全组由
+`template.yaml` 管理；PR migration 的临时 Task Definition、IAM Role 和日志组由
 `infra` 下的 CDK Stack 管理。

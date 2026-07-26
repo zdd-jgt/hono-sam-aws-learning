@@ -93,9 +93,9 @@ jobs:
             case "$file" in
               infra/*|.github/workflows/*|.github/scripts/*) infra=true ;;
             esac
-            # 共享 Router 和 migration runner 不属于单个 PR Stack，不能伪装成已随 PR 部署。
+            # 共享 Router 与公共 SAM 模板不属于单个 PR Stack，不能伪装成已随 PR 部署。
             case "$file" in
-              src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/lib/preview-migration-stack.ts|infra/bin/preview-shared.ts|infra/bin/preview-migrations.ts) shared=true ;;
+              template.yaml|src/preview-router.ts|infra/lib/preview-router-stack.ts|infra/bin/preview-shared.ts) shared=true ;;
             esac
           done <<< "$changed_files"
 
@@ -122,16 +122,16 @@ jobs:
           SHARED_CHANGED: ${{ needs.changes.outputs.shared }}
         run: |
           if [[ "$SHARED_CHANGED" == "true" ]]; then
-            echo "::warning::共享 Router/CodeBuild 基础设施不能由单个 PR 环境隔离部署，本次将跳过自动部署。"
+            echo "::warning::共享 Router/公共 SAM 模板不能由单个 PR 环境隔离部署，本次将跳过自动部署。"
             {
               echo "## 共享基础设施需要手动部署"
               echo
-              echo "本 PR 修改了共享 Router 或 CodeBuild migration Stack。CI 会继续验证，但不会把它冒充为单 PR 环境进行部署。"
-              echo "请审核、合并后再由管理员手动更新 \`shared\` / \`migrations\` Stack。"
+              echo "本 PR 修改了共享 Router 或公共 SAM 模板。CI 会继续验证，但不会把它冒充为单 PR 环境进行部署。"
+              echo "请审核、合并后再由管理员分别更新 CDK \`shared\` Stack 或 SAM 正式 Stack。"
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          echo "本 PR 未修改共享 Router/CodeBuild 基础设施。"
+          echo "本 PR 未修改共享 Router或公共 SAM 基础设施。"
 
   frontend-ci:
     name: Build frontend
@@ -195,15 +195,13 @@ jobs:
       - run: npm ci --prefix infra
       - run: npm --prefix infra run build
       - run: npm --prefix infra run synth -- --quiet -c mode=shared
-      - name: Synthesize shared CodeBuild migration stack
+      - name: Synthesize per-PR ECS migration runner
         run: |
           npm --prefix infra run synth -- --quiet \
-            -c mode=migrations \
-            -c vpcId=vpc-00000000000000000 \
-            -c availabilityZones=ap-northeast-1a,ap-northeast-1c \
-            -c privateSubnetIds=subnet-00000000000000001,subnet-00000000000000002 \
-            -c privateSubnetRouteTableIds=rtb-00000000000000001,rtb-00000000000000002 \
-            -c databaseSecurityGroupId=sg-00000000000000001 \
+            -c mode=pr-migration \
+            -c pullRequestNumber=123 \
+            -c ecrRepositoryName=hono-sam-go-service \
+            -c goImageTag=pr-123-ci-validation \
             -c databaseSecretArn=arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:test-AbCd12 \
             -c databaseHost=example.cluster.local \
             -c databaseName=hono_sam_learning

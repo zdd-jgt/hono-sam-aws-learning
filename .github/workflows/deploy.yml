@@ -1,7 +1,19 @@
 name: Deploy Hono SAM API
 
 on:
-  # 正式环境也只允许人工从 Actions 页面启动，push 到 main 不再自动部署。
+  # 公共资源合并到 main 后由 SAM 自动部署；手动入口仅用于故障兜底或显式开启可选功能。
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/deploy.yml'
+      - 'go-service/**'
+      - 'src/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'samconfig.toml'
+      - 'template.yaml'
+      - 'tsconfig.json'
   workflow_dispatch:
     inputs:
       enable_synthetics_canary:
@@ -44,16 +56,20 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-1' }}
-      STACK_NAME: hono-sam-github-crud
+      # 与 samconfig.toml 的 default.global.parameters.region 保持一致。
+      AWS_REGION: ap-northeast-1
       PRIVATE_SUBNET_IDS: ${{ vars.PRIVATE_SUBNET_IDS }}
       LAMBDA_SECURITY_GROUP_ID: ${{ vars.LAMBDA_SECURITY_GROUP_ID }}
       GO_SERVICE_BASE_URL: ${{ vars.GO_SERVICE_BASE_URL }}
       GO_CANARY_SERVICE_BASE_URL: ${{ vars.GO_CANARY_SERVICE_BASE_URL }}
-      GO_CANARY_PERCENT: ${{ inputs.go_canary_percent }}
       FRONTEND_ALLOWED_ORIGIN: ${{ vars.FRONTEND_ALLOWED_ORIGIN }}
       AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      CLOUDFORMATION_EXECUTION_ROLE_ARN: ${{ vars.CLOUDFORMATION_EXECUTION_ROLE_ARN }}
       AUTH_SECRET_ARN: ${{ secrets.AUTH_SECRET_ARN }}
+      DATABASE_SECRET_ARN: ${{ secrets.DATABASE_SECRET_ARN }}
+      DATABASE_HOST: ${{ vars.DATABASE_HOST }}
+      DATABASE_NAME: ${{ vars.DATABASE_NAME || 'hono_sam_learning' }}
+      ECR_REPOSITORY_NAME: ${{ vars.ECR_REPOSITORY_NAME || 'hono-sam-go-service' }}
 
     steps:
       - name: Checkout
@@ -68,6 +84,49 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Resolve persistent deployment feature flags
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_SYNTHETICS: ${{ inputs.enable_synthetics_canary }}
+          MANUAL_SYNTHETICS_SCHEDULE: ${{ inputs.synthetics_schedule_expression }}
+          MANUAL_LAMBDA_CANARY: ${{ inputs.enable_canary_deployment }}
+          MANUAL_PROFILE_EVENTS: ${{ inputs.enable_profile_events_messaging }}
+          MANUAL_API_ALARMS: ${{ inputs.enable_api_alarms }}
+          MANUAL_GO_CANARY_PERCENT: ${{ inputs.go_canary_percent }}
+          CONFIG_SYNTHETICS: ${{ vars.ENABLE_SYNTHETICS_CANARY }}
+          CONFIG_SYNTHETICS_SCHEDULE: ${{ vars.SYNTHETICS_SCHEDULE_EXPRESSION }}
+          CONFIG_LAMBDA_CANARY: ${{ vars.ENABLE_CANARY_DEPLOYMENT }}
+          CONFIG_PROFILE_EVENTS: ${{ vars.ENABLE_PROFILE_EVENTS_MESSAGING }}
+          CONFIG_API_ALARMS: ${{ vars.ENABLE_API_ALARMS }}
+          CONFIG_GO_CANARY_PERCENT: ${{ vars.GO_CANARY_PERCENT }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            enable_synthetics="${MANUAL_SYNTHETICS:-false}"
+            synthetics_schedule="${MANUAL_SYNTHETICS_SCHEDULE:-rate(15 minutes)}"
+            enable_lambda_canary="${MANUAL_LAMBDA_CANARY:-false}"
+            enable_profile_events="${MANUAL_PROFILE_EVENTS:-false}"
+            enable_api_alarms="${MANUAL_API_ALARMS:-false}"
+            go_canary_percent="${MANUAL_GO_CANARY_PERCENT:-0}"
+          else
+            # main 自动部署沿用仓库变量中的期望状态，避免误删已经开启的可选资源。
+            enable_synthetics="${CONFIG_SYNTHETICS:-false}"
+            synthetics_schedule="${CONFIG_SYNTHETICS_SCHEDULE:-rate(15 minutes)}"
+            enable_lambda_canary="${CONFIG_LAMBDA_CANARY:-false}"
+            enable_profile_events="${CONFIG_PROFILE_EVENTS:-false}"
+            enable_api_alarms="${CONFIG_API_ALARMS:-false}"
+            go_canary_percent="${CONFIG_GO_CANARY_PERCENT:-0}"
+          fi
+          {
+            echo "ENABLE_SYNTHETICS_CANARY=$enable_synthetics"
+            echo "SYNTHETICS_SCHEDULE_EXPRESSION=$synthetics_schedule"
+            echo "ENABLE_CANARY_DEPLOYMENT=$enable_lambda_canary"
+            echo "ENABLE_PROFILE_EVENTS_MESSAGING=$enable_profile_events"
+            echo "ENABLE_API_ALARMS=$enable_api_alarms"
+            echo "GO_CANARY_PERCENT=$go_canary_percent"
+          } >> "$GITHUB_ENV"
+
       - name: Validate deployment configuration
         shell: bash
         run: |
@@ -78,7 +137,12 @@ jobs:
             GO_SERVICE_BASE_URL \
             FRONTEND_ALLOWED_ORIGIN \
             AWS_ROLE_ARN \
-            AUTH_SECRET_ARN
+            CLOUDFORMATION_EXECUTION_ROLE_ARN \
+            AUTH_SECRET_ARN \
+            DATABASE_SECRET_ARN \
+            DATABASE_HOST \
+            DATABASE_NAME \
+            ECR_REPOSITORY_NAME
           do
             if [ -z "${!name:-}" ]; then
               echo "::error::Missing GitHub Actions variable or secret: $name"
@@ -87,6 +151,21 @@ jobs:
           done
           if ! [[ "$GO_CANARY_PERCENT" =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
             echo "::error::go_canary_percent must be an integer from 0 to 100"
+            exit 1
+          fi
+          for name in \
+            ENABLE_SYNTHETICS_CANARY \
+            ENABLE_CANARY_DEPLOYMENT \
+            ENABLE_PROFILE_EVENTS_MESSAGING \
+            ENABLE_API_ALARMS
+          do
+            if [[ "${!name}" != "true" && "${!name}" != "false" ]]; then
+              echo "::error::$name must be true or false"
+              exit 1
+            fi
+          done
+          if [[ -z "$SYNTHETICS_SCHEDULE_EXPRESSION" ]]; then
+            echo "::error::SYNTHETICS_SCHEDULE_EXPRESSION cannot be empty"
             exit 1
           fi
           if [ "$GO_CANARY_PERCENT" -gt 0 ] && [ -z "${GO_CANARY_SERVICE_BASE_URL:-}" ]; then
@@ -103,15 +182,35 @@ jobs:
       - name: Setup SAM CLI
         uses: aws-actions/setup-sam@v2
 
+      - name: Build and push trusted Go migration image
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository_uri="$(aws ecr describe-repositories \
+            --repository-names "$ECR_REPOSITORY_NAME" \
+            --query 'repositories[0].repositoryUri' \
+            --output text)"
+          registry="${repository_uri%%/*}"
+          image_tag="main-${GITHUB_SHA:0:12}"
+
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$registry"
+          docker build \
+            --platform linux/amd64 \
+            --tag "${repository_uri}:${image_tag}" \
+            ./go-service
+          docker push "${repository_uri}:${image_tag}"
+          echo "PREVIEW_MIGRATION_IMAGE_TAG=$image_tag" >> "$GITHUB_ENV"
+
       - name: SAM build
         run: PATH="$PWD/node_modules/.bin:$PATH" sam build
 
       - name: SAM deploy
         run: |
           sam deploy \
-            --stack-name "$STACK_NAME" \
-            --region "$AWS_REGION" \
-            --capabilities CAPABILITY_IAM \
+            --config-file samconfig.toml \
+            --config-env default \
+            --role-arn "$CLOUDFORMATION_EXECUTION_ROLE_ARN" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
             --parameter-overrides \
@@ -122,8 +221,13 @@ jobs:
               GoCanaryPercent="$GO_CANARY_PERCENT" \
               FrontendAllowedOrigin="$FRONTEND_ALLOWED_ORIGIN" \
               AuthSecretArn="$AUTH_SECRET_ARN" \
-              EnableSyntheticsCanary='${{ inputs.enable_synthetics_canary }}' \
-              SyntheticsScheduleExpression='${{ inputs.synthetics_schedule_expression }}' \
-              EnableCanaryDeployment='${{ inputs.enable_canary_deployment }}' \
-              EnableProfileEventsMessaging='${{ inputs.enable_profile_events_messaging }}' \
-              EnableApiAlarms='${{ inputs.enable_api_alarms }}'
+              DatabaseSecretArn="$DATABASE_SECRET_ARN" \
+              DatabaseHost="$DATABASE_HOST" \
+              DatabaseName="$DATABASE_NAME" \
+              PreviewMigrationEcrRepositoryName="$ECR_REPOSITORY_NAME" \
+              PreviewMigrationImageTag="$PREVIEW_MIGRATION_IMAGE_TAG" \
+              EnableSyntheticsCanary="$ENABLE_SYNTHETICS_CANARY" \
+              SyntheticsScheduleExpression="$SYNTHETICS_SCHEDULE_EXPRESSION" \
+              EnableCanaryDeployment="$ENABLE_CANARY_DEPLOYMENT" \
+              EnableProfileEventsMessaging="$ENABLE_PROFILE_EVENTS_MESSAGING" \
+              EnableApiAlarms="$ENABLE_API_ALARMS"
