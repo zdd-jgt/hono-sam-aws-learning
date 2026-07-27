@@ -79,6 +79,7 @@
       ],
       "Resource": [
         "arn:aws:lambda:<AWS_REGION>:<AWS_ACCOUNT_ID>:function:hono-sam-github-crud-*",
+        "arn:aws:lambda:<AWS_REGION>:<AWS_ACCOUNT_ID>:function:cwsyn-hono-sam-api-health-*",
         "arn:aws:lambda:<AWS_REGION>:<AWS_ACCOUNT_ID>:event-source-mapping:*"
       ]
     },
@@ -238,6 +239,12 @@
       "Resource": "arn:aws:synthetics:<AWS_REGION>:<AWS_ACCOUNT_ID>:canary:hono-sam-api-health"
     },
     {
+      "Sid": "ReadRegionalSyntheticsRuntimeLayers",
+      "Effect": "Allow",
+      "Action": "lambda:GetLayerVersion",
+      "Resource": "arn:aws:lambda:<AWS_REGION>:*:layer:Synthetics:*"
+    },
+    {
       "Sid": "ManageFormalLambdaCanaryDeployment",
       "Effect": "Allow",
       "Action": [
@@ -251,6 +258,7 @@
         "codedeploy:GetDeploymentConfig",
         "codedeploy:GetDeploymentGroup",
         "codedeploy:ListTagsForResource",
+        "codedeploy:RegisterApplicationRevision",
         "codedeploy:TagResource",
         "codedeploy:UntagResource",
         "codedeploy:UpdateDeploymentGroup"
