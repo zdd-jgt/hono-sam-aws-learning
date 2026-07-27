@@ -248,8 +248,11 @@ Resources:
         Enabled: !If [UseCanaryDeployment, true, false]
         Type: Canary10Percent5Minutes
         Alarms:
-          - !If [UseCanaryDeployment, !Ref HonoCanaryErrorAlarm, !Ref AWS::NoValue]
-          - !If [UseCanaryDeployment, !Ref HonoApi5xxAlarm, !Ref AWS::NoValue]
+          Fn::If:
+            - UseCanaryDeployment
+            - - !Ref HonoCanaryErrorAlarm
+              - !Ref HonoApi5xxAlarm
+            - []
 
       # 当前 AWS 账户的 Lambda 区域并发额度较低，不设置函数预留并发。
       # 否则会使账户剩余的非预留并发低于 AWS 要求的最小值，导致部署失败。
