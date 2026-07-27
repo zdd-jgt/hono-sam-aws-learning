@@ -112,13 +112,20 @@
       "Effect": "Allow",
       "Action": [
         "ecs:DeleteTaskDefinitions",
-        "ecs:DeregisterTaskDefinition",
-        "ecs:DescribeTaskDefinition",
         "ecs:ListTagsForResource",
         "ecs:TagResource",
         "ecs:UntagResource"
       ],
       "Resource": "arn:aws:ecs:<AWS_REGION>:<AWS_ACCOUNT_ID>:task-definition/hono-sam-preview-migration-cleanup:*"
+    },
+    {
+      "Sid": "ManageFormalMigrationTaskDefinitionWithoutResourceScope",
+      "Effect": "Allow",
+      "Action": [
+        "ecs:DeregisterTaskDefinition",
+        "ecs:DescribeTaskDefinition"
+      ],
+      "Resource": "*"
     },
     {
       "Sid": "ManageFormalMigrationLogGroup",
@@ -197,14 +204,23 @@
         "s3:GetBucketTagging",
         "s3:GetEncryptionConfiguration",
         "s3:GetLifecycleConfiguration",
-        "s3:GetPublicAccessBlock",
+        "s3:GetBucketPublicAccessBlock",
         "s3:ListBucket",
         "s3:PutBucketTagging",
         "s3:PutEncryptionConfiguration",
         "s3:PutLifecycleConfiguration",
-        "s3:PutPublicAccessBlock"
+        "s3:PutBucketPublicAccessBlock"
       ],
       "Resource": "arn:aws:s3:::hono-sam-github-crud-*"
+    },
+    {
+      "Sid": "ReadOnlySamBuildArtifacts",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::<SAM_SOURCE_BUCKET>/hono-sam-github-crud/*"
     },
     {
       "Sid": "ManageFormalSyntheticsCanary",

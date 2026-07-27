@@ -83,10 +83,11 @@ Parameters:
     AllowedValues: ['true', 'false']
     Description: 是否创建并启动会产生费用的 CloudWatch Synthetics 巡检
 
-  SyntheticsScheduleExpression:
-    Type: String
-    Default: rate(15 minutes)
-    Description: Synthetics 巡检频率，学习环境默认每 15 分钟一次
+  SyntheticsScheduleMinutes:
+    Type: Number
+    Default: 15
+    AllowedValues: [5, 10, 15, 30, 60]
+    Description: Synthetics 巡检间隔分钟数，学习环境默认每 15 分钟一次
 
   EnableCanaryDeployment:
     Type: String
@@ -529,7 +530,7 @@ Resources:
       RuntimeVersion: syn-nodejs-puppeteer-16.1
       StartCanaryAfterCreation: true
       Schedule:
-        Expression: !Ref SyntheticsScheduleExpression
+        Expression: !Sub 'rate(${SyntheticsScheduleMinutes} minutes)'
         DurationInSeconds: 0
       RunConfig:
         TimeoutInSeconds: 60

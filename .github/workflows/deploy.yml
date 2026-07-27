@@ -21,11 +21,17 @@ on:
         required: true
         type: boolean
         default: false
-      synthetics_schedule_expression:
-        description: 'Synthetics 调度表达式'
+      synthetics_schedule_minutes:
+        description: 'Synthetics 巡检间隔分钟数'
         required: true
-        type: string
-        default: 'rate(15 minutes)'
+        type: choice
+        options:
+          - '5'
+          - '10'
+          - '15'
+          - '30'
+          - '60'
+        default: '15'
       enable_canary_deployment:
         description: '启用 Lambda 10% / 5 分钟灰度发布（会创建 CodeDeploy 与告警资源）'
         required: true
@@ -89,13 +95,13 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           MANUAL_SYNTHETICS: ${{ inputs.enable_synthetics_canary }}
-          MANUAL_SYNTHETICS_SCHEDULE: ${{ inputs.synthetics_schedule_expression }}
+          MANUAL_SYNTHETICS_SCHEDULE_MINUTES: ${{ inputs.synthetics_schedule_minutes }}
           MANUAL_LAMBDA_CANARY: ${{ inputs.enable_canary_deployment }}
           MANUAL_PROFILE_EVENTS: ${{ inputs.enable_profile_events_messaging }}
           MANUAL_API_ALARMS: ${{ inputs.enable_api_alarms }}
           MANUAL_GO_CANARY_PERCENT: ${{ inputs.go_canary_percent }}
           CONFIG_SYNTHETICS: ${{ vars.ENABLE_SYNTHETICS_CANARY }}
-          CONFIG_SYNTHETICS_SCHEDULE: ${{ vars.SYNTHETICS_SCHEDULE_EXPRESSION }}
+          CONFIG_SYNTHETICS_SCHEDULE_MINUTES: ${{ vars.SYNTHETICS_SCHEDULE_MINUTES }}
           CONFIG_LAMBDA_CANARY: ${{ vars.ENABLE_CANARY_DEPLOYMENT }}
           CONFIG_PROFILE_EVENTS: ${{ vars.ENABLE_PROFILE_EVENTS_MESSAGING }}
           CONFIG_API_ALARMS: ${{ vars.ENABLE_API_ALARMS }}
@@ -104,7 +110,7 @@ jobs:
           set -euo pipefail
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             enable_synthetics="${MANUAL_SYNTHETICS:-false}"
-            synthetics_schedule="${MANUAL_SYNTHETICS_SCHEDULE:-rate(15 minutes)}"
+            synthetics_schedule_minutes="${MANUAL_SYNTHETICS_SCHEDULE_MINUTES:-15}"
             enable_lambda_canary="${MANUAL_LAMBDA_CANARY:-false}"
             enable_profile_events="${MANUAL_PROFILE_EVENTS:-false}"
             enable_api_alarms="${MANUAL_API_ALARMS:-false}"
@@ -112,7 +118,7 @@ jobs:
           else
             # main 自动部署沿用仓库变量中的期望状态，避免误删已经开启的可选资源。
             enable_synthetics="${CONFIG_SYNTHETICS:-false}"
-            synthetics_schedule="${CONFIG_SYNTHETICS_SCHEDULE:-rate(15 minutes)}"
+            synthetics_schedule_minutes="${CONFIG_SYNTHETICS_SCHEDULE_MINUTES:-15}"
             enable_lambda_canary="${CONFIG_LAMBDA_CANARY:-false}"
             enable_profile_events="${CONFIG_PROFILE_EVENTS:-false}"
             enable_api_alarms="${CONFIG_API_ALARMS:-false}"
@@ -120,7 +126,7 @@ jobs:
           fi
           {
             echo "ENABLE_SYNTHETICS_CANARY=$enable_synthetics"
-            echo "SYNTHETICS_SCHEDULE_EXPRESSION=$synthetics_schedule"
+            echo "SYNTHETICS_SCHEDULE_MINUTES=$synthetics_schedule_minutes"
             echo "ENABLE_CANARY_DEPLOYMENT=$enable_lambda_canary"
             echo "ENABLE_PROFILE_EVENTS_MESSAGING=$enable_profile_events"
             echo "ENABLE_API_ALARMS=$enable_api_alarms"
@@ -164,8 +170,8 @@ jobs:
               exit 1
             fi
           done
-          if [[ -z "$SYNTHETICS_SCHEDULE_EXPRESSION" ]]; then
-            echo "::error::SYNTHETICS_SCHEDULE_EXPRESSION cannot be empty"
+          if ! [[ "$SYNTHETICS_SCHEDULE_MINUTES" =~ ^(5|10|15|30|60)$ ]]; then
+            echo "::error::SYNTHETICS_SCHEDULE_MINUTES must be one of 5, 10, 15, 30, or 60"
             exit 1
           fi
           if [ "$GO_CANARY_PERCENT" -gt 0 ] && [ -z "${GO_CANARY_SERVICE_BASE_URL:-}" ]; then
@@ -237,7 +243,7 @@ jobs:
               PreviewMigrationEcrRepositoryName="$ECR_REPOSITORY_NAME" \
               PreviewMigrationImageTag="$PREVIEW_MIGRATION_IMAGE_TAG" \
               EnableSyntheticsCanary="$ENABLE_SYNTHETICS_CANARY" \
-              SyntheticsScheduleExpression="$SYNTHETICS_SCHEDULE_EXPRESSION" \
+              SyntheticsScheduleMinutes="$SYNTHETICS_SCHEDULE_MINUTES" \
               EnableCanaryDeployment="$ENABLE_CANARY_DEPLOYMENT" \
               EnableProfileEventsMessaging="$ENABLE_PROFILE_EVENTS_MESSAGING" \
               EnableApiAlarms="$ENABLE_API_ALARMS"
