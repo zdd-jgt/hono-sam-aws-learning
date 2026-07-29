@@ -34,3 +34,18 @@ PREVIEW_DEPLOYMENT_KEY=feature-20260711
 ```
 
 `PREVIEW_DEPLOYMENT_KEY` 每个 PR 不同，Pages Function 会把它写入 `X-Junigo-Deployment`。不要配置 Go 的地址，因为 Go 服务不对公网开放。
+
+## 性能监控 SDK
+
+前端通过 `vendor/diwang-sdk-0.1.0.tgz` 离线安装 `@diwang/sdk`，不依赖本机绝对路径或公开 npm 仓库。
+
+AWS Ingest Stack 部署完成后，在 Cloudflare Pages 的 Production 环境中配置：
+
+```txt
+VITE_PERFORMANCE_LOG_URL=https://<API ID>.execute-api.ap-northeast-1.amazonaws.com/production/v1/collect
+```
+
+- `projectId` 固定为 `hono-sam-aws-learning`。
+- 性能日志采样率为 10%，错误日志保持采集。
+- Cloudflare 自动使用 `CF_PAGES_COMMIT_SHA` 作为监控版本。
+- 接收地址缺失或无效时 SDK 不启动，也不会阻断页面。
